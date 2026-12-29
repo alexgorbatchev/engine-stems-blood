@@ -1,0 +1,88 @@
+namespace engine_stems_blood
+
+priv fn atom(kind: str, contents: [u8]) -> std.bytes.Bytes {
+    let result = std.bytes.Bytes.new()
+    result.push_u32_be((contents.len() + 8).to_u32())
+    result.push_bytes(kind)
+    result.push_bytes(contents)
+    result
+}
+
+priv fn make_file(variable_sizes: bool, wide_offset: bool, first_audio_byte: u8) -> std.bytes.Bytes {
+    let audio = std.bytes.Bytes.new()
+    for index in 0..40 {
+        audio.push_byte(if index == 20 { first_audio_byte } else { 0u8 })
+    }
+    let file = atom("mdat", audio.view_of())
+
+    let sizes = std.bytes.Bytes.new()
+    sizes.push_u32_be(0)
+    sizes.push_u32_be(if variable_sizes { 0 } else { 20 })
+    sizes.push_u32_be(2)
+    if variable_sizes {
+        sizes.push_u32_be(20)
+        sizes.push_u32_be(20)
+    }
+    let samples = atom("stsz", sizes.view_of())
+
+    let offsets = std.bytes.Bytes.new()
+    offsets.push_u32_be(0)
+    offsets.push_u32_be(1)
+    if wide_offset {
+        offsets.push_u64_be(8)
+        samples.push_bytes(atom("co64", offsets.view_of()).view_of())
+    } else {
+        offsets.push_u32_be(8)
+        samples.push_bytes(atom("stco", offsets.view_of()).view_of())
+    }
+
+    let mapping = std.bytes.Bytes.new()
+    mapping.push_u32_be(0)
+    mapping.push_u32_be(1)
+    mapping.push_u32_be(1)
+    mapping.push_u32_be(2)
+    mapping.push_u32_be(1)
+    samples.push_bytes(atom("stsc", mapping.view_of()).view_of())
+
+    let table = atom("stbl", samples.view_of())
+    let information = atom("minf", table.view_of())
+    let media = atom("mdia", information.view_of())
+    let track = atom("trak", media.view_of())
+    file.push_bytes(atom("moov", track.view_of()).view_of())
+    file
+}
+
+test "reads variable-size samples at 32-bit chunk offsets" {
+    let file = make_file(true, false, 0x20)
+    let metadata = inspect(file.view_of())?
+    assert metadata.file_size == file.len()
+    assert metadata.mdat_offset == 0
+    assert metadata.mdat_size == 48
+    assert metadata.moov_offset == 48
+    assert metadata.moov_size == file.len() - 48
+    assert metadata.sample_count == 2
+    assert metadata.chunk_count == 1
+    assert metadata.sample_format == .EngineStereo
+}
+
+test "reads constant-size samples at 64-bit chunk offsets" {
+    let file = make_file(false, true, 0x21)
+    let metadata = inspect(file.view_of())?
+    assert metadata.sample_count == 2
+    assert metadata.chunk_count == 1
+    assert metadata.sample_format == .EngineStereo
+}
+
+test "flags an unrecognized Engine sample marker" {
+    let file = make_file(true, true, 0x00)
+    let metadata = inspect(file.view_of())?
+    assert metadata.sample_format == .Unrecognized
+}
+
+test "rejects truncated containers" {
+    let file = make_file(true, false, 0x20)
+    for length in 0..file.len() {
+        let result = try inspect(file.view_of()[0..length])
+        assert result is .Err(_)
+    }
+}

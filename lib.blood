@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT
+// Container metadata behavior derived from alexgorbatchev/engine-stem-cli.
+namespace engine_stems_blood
+
+@derive(Show)
+pub struct Metadata {
+    pub file_size: u64,
+    pub mdat_offset: u64,
+    pub mdat_size: u64,
+    pub moov_offset: u64,
+    pub moov_size: u64,
+    pub sample_count: u64,
+    pub chunk_count: u64,
+    pub sample_format: SampleFormat,
+    pub channel_count: u64,
+    pub sample_rate: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SampleFormat {
+    EngineStereo,
+    Unrecognized,
+    InsufficientData,
+}
+
+@derive(Show)
+pub struct BadContainer {
+    pub reason: str,
+}
+
+@derive(Copy)
+priv struct BoxRange {
+    start: u64,
+    body: u64,
+    end: u64,
+}
+
+priv fn integer(data: [u8], start: u64, width: u64, end: u64) -> Option<u64> {
+    if start > end || width > end - start {
+        return .None
+    }
+    let value = 0u64
+    for at in start..start + width {
+        value = (value << 8) | data[at].to_u64()
+    }
+    .Some(value)
+}
+
+priv fn find_box(data: [u8], start: u64, end: u64, kind: [u8]) -> Option<BoxRange> {
+    let offset = start
+    while end - offset >= 8 {
+        let short_size = integer(data, offset, 4, end)?
+        let header = if short_size == 1 { 16u64 } else { 8u64 }
+        let size = match short_size {
+            0 => end - offset,
+            1 => integer(data, offset + 8, 8, end)?,
+            _ => short_size,
+        }
+        if size < header || size > end - offset {
+            return .None
+        }
+        if std.bytes.cmp(data[offset + 4..offset + 8], kind) == .Equal {
+            return .Some(BoxRange { start: offset, body: offset + header, end: offset + size })
+        }
+        offset += size
+    }
+    .None
+}
+
+priv fn required(data: [u8], parent: BoxRange, kind: str) -> BoxRange fails { BadContainer } {
+    let .Some(found) = find_box(data, parent.body, parent.end, kind) else {
+        fail BadContainer { reason: "no $kind box found" }
+    }
+    found
+}
+
+@derive(Copy)
+priv struct Table {
+    count: u64,
+    width: u64,
+    start: u64,
+    end: u64,
+}
+
+priv fn read_table(data: [u8], box_range: BoxRange, skip: u64, width: u64, name: str) -> Table
+    fails { BadContainer }
+{
+    if box_range.end - box_range.body < skip + 4 {
+        fail BadContainer { reason: "invalid $name box offset/size" }
+    }
+    let start = box_range.body + skip + 4
+    let count = integer(data, start - 4, 4, box_range.end) ?? 0
+    if width > 0 && count > (box_range.end - start) / width {
+        fail BadContainer { reason: "truncated $name box entries" }
+    }
+    Table { count, width, start, end: box_range.end }
+}
+
+priv fn first_audible_offset(data: [u8], chunks: Table, mapping: Table, first_size: u64) -> Option<u64> {
+    let consumed = 0u64
+    let rule = 0u64
+    let samples_per_chunk = 1u64
+    for chunk in 0..chunks.count {
+        while rule < mapping.count {
+            let offset = mapping.start + rule * mapping.width
+            let first_chunk = integer(data, offset, 4, mapping.end)?
+            if first_chunk > chunk + 1 {
+                break
+            }
+            samples_per_chunk = integer(data, offset + 4, 4, mapping.end)?
+            rule += 1
+        }
+        if consumed + samples_per_chunk > 1 {
+            let offset = integer(data, chunks.start + chunk * chunks.width, chunks.width, chunks.end)?
+            let skip = if consumed == 1 { 0u64 } else { first_size }
+            if offset > data.len() || skip > data.len() - offset {
+                return .None
+            }
+            return .Some(offset + skip)
+        }
+        consumed += samples_per_chunk
+    }
+    .None
+}
+
+priv fn sample_format(data: [u8], media: BoxRange, sizes: Table, constant_size: u64, chunks: Table, mapping: Table) -> SampleFormat {
+    if sizes.count < 2 {
+        return .InsufficientData
+    }
+    let first_size = if constant_size == 0 { integer(data, sizes.start, 4, sizes.end) ?? 0 } else { constant_size }
+    let size = if constant_size == 0 { integer(data, sizes.start + 4, 4, sizes.end) ?? 0 } else { constant_size }
+    let .Some(offset) = first_audible_offset(data, chunks, mapping, first_size) else {
+        return .InsufficientData
+    }
+    if size < 16 || offset < media.body || offset > media.end || size > media.end - offset {
+        return .InsufficientData
+    }
+    match data[offset] {
+        0x20 | 0x21 => .EngineStereo,
+        _ => .Unrecognized,
+    }
+}
+
+pub fn inspect(data: [u8]) -> Metadata fails { BadContainer } {
+    let whole = BoxRange { start: 0, body: 0, end: data.len() }
+    let mdat = required(data, whole, "mdat")?
+    let moov = required(data, whole, "moov")?
+    let track = required(data, moov, "trak")?
+    let media = required(data, track, "mdia")?
+    let information = required(data, media, "minf")?
+    let samples = required(data, information, "stbl")?
+    let stsz = required(data, samples, "stsz")?
+    if stsz.end - stsz.body < 12 {
+        fail BadContainer { reason: "invalid stsz box offset/size" }
+    }
+    let constant_size = integer(data, stsz.body + 4, 4, stsz.end) ?? 0
+    let sizes = read_table(data, stsz, 8, if constant_size == 0 { 4 } else { 0 }, "stsz")?
+    if constant_size > 0 && sizes.count > data.len() {
+        fail BadContainer { reason: "invalid constant sample count" }
+    }
+    let chunks = if find_box(data, samples.body, samples.end, "co64") is .Some(wide) {
+        read_table(data, wide, 4, 8, "co64")?
+    } else {
+        read_table(data, required(data, samples, "stco")?, 4, 4, "stco")?
+    }
+    let mapping = read_table(data, required(data, samples, "stsc")?, 4, 12, "stsc")?
+    Metadata {
+        file_size: data.len(),
+        mdat_offset: mdat.start,
+        mdat_size: mdat.end - mdat.start,
+        moov_offset: moov.start,
+        moov_size: moov.end - moov.start,
+        sample_count: sizes.count,
+        chunk_count: chunks.count,
+        sample_format: sample_format(data, mdat, sizes, constant_size, chunks, mapping),
+        channel_count: 8,
+        sample_rate: 44100,
+    }
+}
