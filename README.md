@@ -6,6 +6,6 @@ Read the MP4 container metadata of an Engine DJ stem file from a Blood program. 
 
 The implementation derives its metadata layout and sample hint from [engine-stem-cli](https://github.com/alexgorbatchev/engine-stem-cli).
 
-Install Blood 0.0.25, then run `just check` to type-check, lint, and run the tests. The fixtures construct their container metadata and sample bytes in memory.
+Install Blood 0.0.26, then run `just check` to type-check, lint, and run the tests. The fixtures construct their container metadata and sample bytes in memory.
 
 [MIT License](LICENSE)
