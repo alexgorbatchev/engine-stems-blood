@@ -80,3 +80,44 @@ test "refuses malformed padding and partial blocks without output" {
     assert !decrypt_sample(cipher_from_key(key_from_hex("000102030405060708090a0b0c0d0e0f")), unhex("6fe9671e4de7a96fd2022d61ef944988"), mut out)
     assert out.to_str()? == "kept"
 }
+
+priv fn raw_encrypted(key: str, plaintext: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let cipher = cipher_from_key(key_from_hex(key))
+    let data = unhex(plaintext)
+    for at in 0..data.len() / 16 {
+        let block: [u8; 16] = [0; 16]
+        for index in 0..16 {
+            block[index] = data[at * 16 + index]
+        }
+        encrypt_block(cipher, block, mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "encrypts the FIPS-197 AES-128 example vectors" {
+    // Appendix C.1, then appendix B.
+    assert raw_encrypted("000102030405060708090a0b0c0d0e0f", "00112233445566778899aabbccddeeff")
+        == unhex("69c4e0d86a7b0430d8cdb78070b4c55a")
+    assert raw_encrypted("2b7e151628aed2a6abf7158809cf4f3c", "3243f6a8885a308d313198a2e0370734")
+        == unhex("3925841d02dc09fbdc118597196a0b32")
+}
+
+test "encrypts the NIST SP 800-38A ECB-AES128 vectors" {
+    let ciphertext = "3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf43b1cd7f598ece23881b00e3ed0306887b0c785e27e8ad3f8223207104725dd4"
+    let plaintext = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+    assert raw_encrypted("2b7e151628aed2a6abf7158809cf4f3c", plaintext) == unhex(ciphertext)
+}
+
+// The pairs come from OpenSSL's aes-128-ecb, which also adds PKCS#7 padding.
+test "pads partial and whole final blocks as OpenSSL does" {
+    let cipher = cipher_from_key(synthetic_key)
+    let out = std.bytes.Bytes.new()
+    for pair in sample_pairs {
+        out.clear()
+        out.push_str("kept")
+        encrypt_sample(cipher, unhex(pair.0), mut out)
+        assert out.view_of()[..4] == b"kept"
+        assert out.view_of()[4..] == unhex(pair.1).view_of()
+    }
+}

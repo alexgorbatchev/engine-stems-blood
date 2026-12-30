@@ -145,9 +145,14 @@ priv fn samples_of(encrypted: bool) -> Vec<Vec<u8>> {
     [unhex(if encrypted { pair.1 } else { pair.0 }) for pair in sample_pairs]
 }
 
-priv fn decrypt_file(file: std.bytes.Bytes) -> Decrypted fails { BadContainer } {
+priv fn decrypt_file(file: std.bytes.Bytes) -> Converted fails { BadContainer } {
     let layout = read_layout(file.view_of())?
     layout.decrypt<BadContainer>(file.view_of(), cipher_from_key(synthetic_key)) { => }?
+}
+
+priv fn encrypt_file(file: std.bytes.Bytes) -> Converted fails { BadContainer } {
+    let layout = read_layout(file.view_of())?
+    layout.encrypt<BadContainer>(file.view_of(), cipher_from_key(synthetic_key)) { => }?
 }
 
 priv fn failure(file: std.bytes.Bytes) -> str {
@@ -323,4 +328,64 @@ test "accepts what it reports as encrypted" {
         assert inspect(clear.view_of())?.encryption == .Clear
         assert failure(clear) != "accepted"
     }
+}
+
+test "encrypts every container layout to the equivalent encrypted container" {
+    for run in 1..=5 {
+        for flags in 0..32 {
+            let shape = Shape {
+                run,
+                wide: flags % 2 == 1,
+                movie_first: flags / 2 % 2 == 1,
+                second_track: flags / 4 % 2 == 1,
+                gap: if flags / 8 % 2 == 1 { 7 } else { 0 },
+            }
+            if flags / 16 == 1 {
+                shape.open_media = !shape.second_track && shape.movie_first
+            }
+            let encrypted = encrypt_file(make_container(samples_of(false), shape))?
+            shape.open_media = false
+            assert encrypted.bytes.view_of() == make_container(samples_of(true), shape).view_of()
+            assert encrypted.padding_bytes == 14 + 16 + 1 + 6 + 15
+        }
+    }
+}
+
+test "grows a constant-size table into listed sizes when encrypting" {
+    let clear: Vec<Vec<u8>> = [unhex(sample_pairs[0].0), unhex(sample_pairs[0].0)]
+    let encrypted: Vec<Vec<u8>> = [unhex(sample_pairs[0].1), unhex(sample_pairs[0].1)]
+    for movie_first in [false, true] {
+        let shape = Shape { constant: true, movie_first, second_track: true }
+        let converted = encrypt_file(make_container(clear, shape))?
+        assert converted.bytes.view_of() == make_container(encrypted, Shape { constant: false, ..shape }).view_of()
+    }
+}
+
+test "decrypting what it encrypted restores the clear container" {
+    for run in 1..=5 {
+        let clear = make_container(samples_of(false), Shape { run, second_track: true, gap: 3 })
+        let encrypted = encrypt_file(clear)?.bytes
+        assert inspect(encrypted.view_of())?.encryption == .Encrypted
+        assert decrypt_file(encrypted)?.bytes.view_of() == clear.view_of()
+    }
+}
+
+test "encryption stops when the caller's check fails before a sample" {
+    let file = make_container(samples_of(false), Shape {})
+    let layout = read_layout(file.view_of())?
+    let checked = 0u64
+    let result = try {
+        let _ = layout.encrypt<Stopped>(file.view_of(), cipher_from_key(synthetic_key)) { =>
+            checked += 1
+            if checked == 3 {
+                fail Stopped {}
+            }
+        }?
+        false
+    } catch {
+        Stopped {} => true,
+        BadContainer { .. } => false,
+    }
+    assert result
+    assert checked == 3
 }

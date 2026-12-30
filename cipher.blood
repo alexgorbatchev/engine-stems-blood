@@ -4,12 +4,15 @@ namespace engine_stems_blood
 priv const block_len: u64 = 16
 priv const final_round: u64 = 40
 
-/// AES-128-ECB decryption with PKCS#7 padding, applied to each MP4 sample on its own. The key
-/// cannot be read back or formatted.
+/// AES-128-ECB with PKCS#7 padding, applied to each MP4 sample on its own. The key cannot be read
+/// back or formatted.
 pub struct Cipher {
-    priv round_keys: [u32; 44],
-    priv substitution: [u8; 256],
-    priv mixed: [u32; 256],
+    priv encrypt_keys: [u32; 44],
+    priv forward: [u8; 256],
+    priv forward_mixed: [u32; 256],
+    priv decrypt_keys: [u32; 44],
+    priv inverse: [u8; 256],
+    priv inverse_mixed: [u32; 256],
 }
 
 /// Doubles a field element in GF(2^8) with the AES polynomial.
@@ -39,6 +42,12 @@ priv fn substitution_box() -> [u8; 256] {
     }
     table[0] = 0x63
     table
+}
+
+/// One column of MixColumns for a byte in the first row.
+priv fn forward_column(value: u32) -> u32 {
+    let two = double(value)
+    (two << 24) | (value << 16) | (value << 8) | (two ^ value)
 }
 
 /// One column of InvMixColumns for a byte in the first row.
@@ -85,24 +94,71 @@ priv fn cipher_from_key(key: [u8; 16]) -> Cipher {
         words[index] = words[index - 4] ^ word
     }
 
-    let substitution: [u8; 256] = [0; 256]
-    let mixed: [u32; 256] = [0; 256]
+    let inverse: [u8; 256] = [0; 256]
+    let inverse_mixed: [u32; 256] = [0; 256]
+    let forward_mixed: [u32; 256] = [0; 256]
     for value in 0..256 {
         let substituted = forward[value].to_u64()
-        substitution[substituted] = value.to_u8()
-        mixed[substituted] = inverse_column(value.to_u32())
+        inverse[substituted] = value.to_u8()
+        inverse_mixed[substituted] = inverse_column(value.to_u32())
+        forward_mixed[value] = forward_column(substituted.to_u32())
     }
     // The equivalent inverse cipher takes its inner round keys through InvMixColumns.
+    let encrypt_keys = words
     for index in 4..final_round {
         let plain = substitute(forward, words[index], words[index], words[index], words[index])
-        words[index] = mix(mixed, plain, plain, plain, plain)
+        words[index] = mix(inverse_mixed, plain, plain, plain, plain)
     }
-    Cipher { round_keys: words, substitution, mixed }
+    Cipher { encrypt_keys, forward, forward_mixed, decrypt_keys: words, inverse, inverse_mixed }
+}
+
+/// Appends one encrypted block to `out`.
+priv fn encrypt_block(cipher: Cipher, block: [u8; 16], mut out: std.bytes.Bytes) {
+    let keys = cipher.encrypt_keys
+    let a = std.bytes.load_u32_be(block, 0) ^ keys[0]
+    let b = std.bytes.load_u32_be(block, 4) ^ keys[1]
+    let c = std.bytes.load_u32_be(block, 8) ^ keys[2]
+    let d = std.bytes.load_u32_be(block, 12) ^ keys[3]
+    for step in 1..10 {
+        let round = step * 4
+        let next_a = mix(cipher.forward_mixed, a, b, c, d) ^ keys[round]
+        let next_b = mix(cipher.forward_mixed, b, c, d, a) ^ keys[round + 1]
+        let next_c = mix(cipher.forward_mixed, c, d, a, b) ^ keys[round + 2]
+        d = mix(cipher.forward_mixed, d, a, b, c) ^ keys[round + 3]
+        a = next_a
+        b = next_b
+        c = next_c
+    }
+    out.push_u32_be(substitute(cipher.forward, a, b, c, d) ^ keys[final_round])
+    out.push_u32_be(substitute(cipher.forward, b, c, d, a) ^ keys[final_round + 1])
+    out.push_u32_be(substitute(cipher.forward, c, d, a, b) ^ keys[final_round + 2])
+    out.push_u32_be(substitute(cipher.forward, d, a, b, c) ^ keys[final_round + 3])
+}
+
+/// Appends the encrypted blocks of one sample to `out`, adding PKCS#7 padding. A sample of whole
+/// blocks gains a full block of padding.
+priv fn encrypt_sample(cipher: Cipher, sample: [u8], mut out: std.bytes.Bytes) {
+    let whole = sample.len() - sample.len() % block_len
+    let block: [u8; 16] = [0; 16]
+    let at = 0u64
+    while at < whole {
+        for index in 0..block_len {
+            block[index] = sample[at + index]
+        }
+        encrypt_block(cipher, block, mut out)
+        at += block_len
+    }
+    let rest = sample.len() - whole
+    let padding = (block_len - rest).to_u8()
+    for index in 0..block_len {
+        block[index] = if index < rest { sample[whole + index] } else { padding }
+    }
+    encrypt_block(cipher, block, mut out)
 }
 
 /// Appends the decrypted blocks to `out`, padding included.
 priv fn decrypt_blocks(cipher: Cipher, data: [u8], mut out: std.bytes.Bytes) {
-    let keys = cipher.round_keys
+    let keys = cipher.decrypt_keys
     let at = 0u64
     while data.len() - at >= block_len {
         let a = std.bytes.load_u32_be(data, at) ^ keys[final_round]
@@ -111,18 +167,18 @@ priv fn decrypt_blocks(cipher: Cipher, data: [u8], mut out: std.bytes.Bytes) {
         let d = std.bytes.load_u32_be(data, at + 12) ^ keys[final_round + 3]
         for step in 1..10 {
             let round = final_round - step * 4
-            let next_a = mix(cipher.mixed, a, d, c, b) ^ keys[round]
-            let next_b = mix(cipher.mixed, b, a, d, c) ^ keys[round + 1]
-            let next_c = mix(cipher.mixed, c, b, a, d) ^ keys[round + 2]
-            d = mix(cipher.mixed, d, c, b, a) ^ keys[round + 3]
+            let next_a = mix(cipher.inverse_mixed, a, d, c, b) ^ keys[round]
+            let next_b = mix(cipher.inverse_mixed, b, a, d, c) ^ keys[round + 1]
+            let next_c = mix(cipher.inverse_mixed, c, b, a, d) ^ keys[round + 2]
+            d = mix(cipher.inverse_mixed, d, c, b, a) ^ keys[round + 3]
             a = next_a
             b = next_b
             c = next_c
         }
-        out.push_u32_be(substitute(cipher.substitution, a, d, c, b) ^ keys[0])
-        out.push_u32_be(substitute(cipher.substitution, b, a, d, c) ^ keys[1])
-        out.push_u32_be(substitute(cipher.substitution, c, b, a, d) ^ keys[2])
-        out.push_u32_be(substitute(cipher.substitution, d, c, b, a) ^ keys[3])
+        out.push_u32_be(substitute(cipher.inverse, a, d, c, b) ^ keys[0])
+        out.push_u32_be(substitute(cipher.inverse, b, a, d, c) ^ keys[1])
+        out.push_u32_be(substitute(cipher.inverse, c, b, a, d) ^ keys[2])
+        out.push_u32_be(substitute(cipher.inverse, d, c, b, a) ^ keys[3])
         at += block_len
     }
 }

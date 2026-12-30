@@ -42,7 +42,7 @@ pub struct Layout {
     pub chunk_count: u64,
 }
 
-pub struct Decrypted {
+pub struct Converted {
     pub bytes: std.bytes.Bytes,
     pub padding_bytes: u64,
 }
@@ -401,18 +401,20 @@ pub fn read_layout(data: [u8]) -> Layout fails { BadContainer } {
     Layout { nodes, media, tracks, sizes_box, sample_count, chunk_count }
 }
 
-/// One rewritten sample: where it was, and where its clear bytes sit in the scratch buffer.
+/// One rewritten sample: where it was, and where its new bytes sit in the scratch buffer.
 @derive(Copy)
 priv struct Change {
     old: Extent,
-    clear: Extent,
+    new: Extent,
 }
 
-/// Clear samples in file order, with the bytes removed up to and including each one.
+/// Rewritten samples in file order, with the old and new bytes of all samples up to and including
+/// each one.
 priv struct Changes {
     items: Vec<Change>,
-    removed: Vec<u64>,
-    /// Clear lengths in sample order.
+    old_totals: Vec<u64>,
+    new_totals: Vec<u64>,
+    /// New lengths in sample order.
     sizes: Vec<u64>,
 }
 
@@ -431,9 +433,12 @@ priv fn changes_before(changes: Changes, offset: u64) -> u64 {
     low
 }
 
-/// Bytes removed from the media between `start` and `offset`.
-priv fn removed_between(changes: Changes, start: u64, offset: u64) -> u64 {
-    changes.removed[changes_before(changes, offset)] - changes.removed[changes_before(changes, start)]
+/// The rewritten distance from `start` to `offset`, both offsets in the old media.
+priv fn resized(changes: Changes, start: u64, offset: u64) -> u64 {
+    let first = changes_before(changes, start)
+    let last = changes_before(changes, offset)
+    offset - start - (changes.old_totals[last] - changes.old_totals[first])
+        + (changes.new_totals[last] - changes.new_totals[first])
 }
 
 priv fn push_header(mut out: std.bytes.Bytes, kind: str, length: u64) {
@@ -451,10 +456,6 @@ priv fn header_length(length: u64) -> u64 {
     if length + 8 > largest_compact { 16 } else { 8 }
 }
 
-priv fn media_length(extent: Extent, changes: Changes) -> u64 {
-    extent.end - extent.start - removed_between(changes, extent.start, extent.end)
-}
-
 /// Every box's size before and after the rewrite, by node index.
 priv fn size_changes(layout: Layout, changes: Changes) -> (Vec<u64>, Vec<u64>) {
     let old_sizes = Vec.with_capacity<u64>(layout.nodes.len())
@@ -465,7 +466,7 @@ priv fn size_changes(layout: Layout, changes: Changes) -> (Vec<u64>, Vec<u64>) {
     }
     let media = 0u64
     for index in children_named(layout.nodes, no_parent, "mdat") {
-        let length = media_length(layout.media[media], changes)
+        let length = resized(changes, layout.media[media].start, layout.media[media].end)
         media += 1
         new_sizes[index] = header_length(length) + length
     }
@@ -485,13 +486,13 @@ priv fn size_changes(layout: Layout, changes: Changes) -> (Vec<u64>, Vec<u64>) {
     (old_sizes, new_sizes)
 }
 
-priv fn push_media(data: [u8], extent: Extent, changes: Changes, clear: std.bytes.Bytes, mut out: std.bytes.Bytes) {
-    push_header(mut out, "mdat", media_length(extent, changes))
+priv fn push_media(data: [u8], extent: Extent, changes: Changes, samples: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    push_header(mut out, "mdat", resized(changes, extent.start, extent.end))
     let copied = extent.start
     for index in changes_before(changes, extent.start)..changes_before(changes, extent.end) {
         let change = changes.items[index]
         out.push_bytes(data[copied..change.old.start])
-        out.push_bytes(clear.view_of()[change.clear.start..change.clear.end])
+        out.push_bytes(samples.view_of()[change.new.start..change.new.end])
         copied = change.old.end
     }
     out.push_bytes(data[copied..extent.end])
@@ -511,7 +512,7 @@ priv fn push_offsets(layout: Layout, track_index: u64, changes: Changes, new_med
             fail BadContainer { reason: "chunk offset lies outside media" }
         }
         let start = layout.media[index].start
-        let offset = new_media[index] + (chunk - start) - removed_between(changes, start, chunk)
+        let offset = new_media[index] + resized(changes, start, chunk)
         if wide {
             out.push_u64_be(offset)
         } else if offset > largest_compact {
@@ -541,7 +542,7 @@ priv fn new_media_starts(layout: Layout, changes: Changes, new_sizes: Vec<u64>) 
             continue
         }
         if layout.nodes[index].kind == "mdat" {
-            starts.push(position + header_length(media_length(layout.media[starts.len()], changes)))
+            starts.push(position + header_length(resized(changes, layout.media[starts.len()].start, layout.media[starts.len()].end)))
         }
         position += new_sizes[index]
     }
@@ -559,7 +560,7 @@ priv fn track_of_offsets(layout: Layout, index: u64) -> Option<u64> {
 
 /// Copies the container, replacing media, the first track's sizes, and every chunk-offset table,
 /// and updating the sizes of the boxes around them.
-priv fn rewrite(data: [u8], layout: Layout, changes: Changes, clear: std.bytes.Bytes) -> std.bytes.Bytes
+priv fn rewrite(data: [u8], layout: Layout, changes: Changes, samples: std.bytes.Bytes) -> std.bytes.Bytes
     fails { BadContainer }
 {
     let (old_sizes, new_sizes) = size_changes(layout, changes)
@@ -572,7 +573,7 @@ priv fn rewrite(data: [u8], layout: Layout, changes: Changes, clear: std.bytes.B
         let end = layout.nodes[index].end
         if layout.nodes[index].parent == no_parent && layout.nodes[index].kind == "mdat" {
             out.push_bytes(data[copied..start])
-            push_media(data, layout.media[media], changes, clear, mut out)
+            push_media(data, layout.media[media], changes, samples, mut out)
             media += 1
             copied = end
         } else if index == layout.sizes_box {
@@ -602,33 +603,70 @@ priv fn rewrite(data: [u8], layout: Layout, changes: Changes, clear: std.bytes.B
     out
 }
 
+@derive(Copy, Eq)
+priv enum Operation {
+    Decrypt,
+    Encrypt,
+}
+
+priv fn convert<E>(layout: Layout, data: [u8], cipher: Cipher, operation: Operation,
+    before_sample: () -> () from { before_sample } fails E) -> Converted fails { BadContainer, E }
+{
+    let output = std.bytes.Bytes.with_capacity(data.len())
+    let changes = Changes { items: [], old_totals: [0], new_totals: [0], sizes: [] }
+    let samples = layout.tracks[0].samples.view_of()
+    let padding_bytes = 0u64
+    for index in 0..samples.len() {
+        before_sample()?
+        let old = samples[index]
+        let sample = data[old.start..old.end]
+        let start = output.len()
+        match operation {
+            .Encrypt => {
+                encrypt_sample(cipher, sample, mut output)
+                if output.len() - start > largest_compact {
+                    fail BadContainer { reason: "sample exceeds stsz size limit" }
+                }
+                padding_bytes += output.len() - start - sample.len()
+            },
+            .Decrypt => {
+                if !decrypt_sample(cipher, sample, mut output) {
+                    fail BadContainer { reason: "decrypting sample $index: sample has invalid AES block length or PKCS#7 padding" }
+                }
+                if output.len() == start {
+                    fail BadContainer { reason: "decrypted audio sample is empty" }
+                }
+                padding_bytes += sample.len() - (output.len() - start)
+            },
+        }
+        changes.items.push(Change { old, new: Extent { start, end: output.len() } })
+        changes.sizes.push(output.len() - start)
+    }
+    changes.items.sort_by { a, b => a.old.start.cmp(b.old.start) }
+    let old_total = 0u64
+    let new_total = 0u64
+    for change in changes.items {
+        old_total += change.old.end - change.old.start
+        new_total += change.new.end - change.new.start
+        changes.old_totals.push(old_total)
+        changes.new_totals.push(new_total)
+    }
+    Converted { bytes: rewrite(data, layout, changes, output)?, padding_bytes }
+}
+
 /// Decrypts the first track of the container that `layout` was read from. Other tracks, opaque
 /// boxes, and gaps between samples are preserved. `before_sample` runs ahead of every sample; its
 /// failure stops the work.
 pub fn Layout.decrypt<E>(layout: Layout, data: [u8], cipher: Cipher, before_sample: () -> () from { before_sample } fails E)
-    -> Decrypted fails { BadContainer, E }
+    -> Converted fails { BadContainer, E }
 {
-    let clear = std.bytes.Bytes.with_capacity(data.len())
-    let changes = Changes { items: [], removed: [0], sizes: [] }
-    let samples = layout.tracks[0].samples.view_of()
-    for index in 0..samples.len() {
-        before_sample()?
-        let old = samples[index]
-        let start = clear.len()
-        if !decrypt_sample(cipher, data[old.start..old.end], mut clear) {
-            fail BadContainer { reason: "decrypting sample $index: sample has invalid AES block length or PKCS#7 padding" }
-        }
-        if clear.len() == start {
-            fail BadContainer { reason: "decrypted audio sample is empty" }
-        }
-        changes.items.push(Change { old, clear: Extent { start, end: clear.len() } })
-        changes.sizes.push(clear.len() - start)
-    }
-    changes.items.sort_by { a, b => a.old.start.cmp(b.old.start) }
-    let padding_bytes = 0u64
-    for change in changes.items {
-        padding_bytes += (change.old.end - change.old.start) - (change.clear.end - change.clear.start)
-        changes.removed.push(padding_bytes)
-    }
-    Decrypted { bytes: rewrite(data, layout, changes, clear)?, padding_bytes }
+    convert<E>(layout, data, cipher, .Decrypt, before_sample)?
+}
+
+/// Encrypts the first track of the container that `layout` was read from, preserving the same
+/// content as [`Layout.decrypt`]. Every sample is encrypted, whether or not it already is.
+pub fn Layout.encrypt<E>(layout: Layout, data: [u8], cipher: Cipher, before_sample: () -> () from { before_sample } fails E)
+    -> Converted fails { BadContainer, E }
+{
+    convert<E>(layout, data, cipher, .Encrypt, before_sample)?
 }
