@@ -1,0 +1,326 @@
+namespace engine_stems_blood
+
+/// Clear samples with their OpenSSL aes-128-ecb ciphertexts under the synthetic key.
+priv const sample_pairs: [(str, str); 5] = [
+    ("20ff", "69e0311e93635bd07d5a7e8792253ad1"),
+    ("210102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "f37e4aa5fbe0e42d752337a9960fab1b3a0e8d1cfb33d5c3bda102a4e000c67cbce3c340eef596f194eeec228604fb91"),
+    ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "18cde1929e08d4eee4c7c7f2fdd5975e"),
+    ("20414243444546474849", "6fe9671e4de7a96fd2022d61ef944988"),
+    ("555555555555555555555555555555555555555555555555555555555555555555", "613277ecca1be140069d1471565c500f613277ecca1be140069d1471565c500fa8fd127c6a44a234a58c7746887f39e6"),
+]
+
+@derive(Copy)
+priv struct Shape {
+    constant: bool = false,
+    wide: bool = false,
+    movie_first: bool = false,
+    /// Samples per chunk.
+    run: u64 = 2,
+    /// Unreferenced bytes ahead of every chunk.
+    gap: u64 = 0,
+    second_track: bool = false,
+    large_boxes: bool = false,
+    open_media: bool = false,
+}
+
+priv fn sized(kind: str, contents: [u8], large: bool) -> std.bytes.Bytes {
+    if !large {
+        return atom(kind, contents)
+    }
+    let result = std.bytes.Bytes.new()
+    result.push_u32_be(1)
+    result.push_bytes(kind)
+    result.push_u64_be(contents.len() + 16)
+    result.push_bytes(contents)
+    result
+}
+
+priv fn table(kind: str, values: [u64], wide: bool) -> std.bytes.Bytes {
+    let contents = std.bytes.Bytes.new()
+    contents.push_u32_be(0)
+    contents.push_u32_be(values.len().to_u32())
+    for value in values {
+        if wide {
+            contents.push_u64_be(value)
+        } else {
+            contents.push_u32_be(value.to_u32())
+        }
+    }
+    atom(kind, contents.view_of())
+}
+
+priv fn track(sizes: [u64], chunks: [u64], shape: Shape) -> std.bytes.Bytes {
+    let entry = std.bytes.Bytes.new()
+    entry.push_bytes(Vec.filled<u8>(28, 0))
+    entry.push_bytes(atom("esds", b"\0\0\0\0").view_of())
+    let description = std.bytes.Bytes.new()
+    description.push_u64_be(1)
+    description.push_bytes(atom("mp4a", entry.view_of()).view_of())
+    let samples = atom("stsd", description.view_of())
+    let contents = std.bytes.Bytes.new()
+    contents.push_u32_be(0)
+    contents.push_u32_be(if shape.constant { sizes[0].to_u32() } else { 0 })
+    contents.push_u32_be(sizes.len().to_u32())
+    if !shape.constant {
+        for size in sizes {
+            contents.push_u32_be(size.to_u32())
+        }
+    }
+    samples.push_bytes(atom("stsz", contents.view_of()).view_of())
+    let mapping = std.bytes.Bytes.new()
+    let whole = sizes.len() / shape.run
+    let rest = sizes.len() % shape.run
+    mapping.push_u32_be(0)
+    mapping.push_u32_be(if whole > 0 && rest > 0 { 2 } else { 1 })
+    if whole > 0 {
+        for value in [1u64, shape.run, 1] {
+            mapping.push_u32_be(value.to_u32())
+        }
+    }
+    if rest > 0 {
+        for value in [whole + 1, rest, 1] {
+            mapping.push_u32_be(value.to_u32())
+        }
+    }
+    samples.push_bytes(atom("stsc", mapping.view_of()).view_of())
+    samples.push_bytes(table(if shape.wide { "co64" } else { "stco" }, chunks, shape.wide).view_of())
+    let media = sized("minf", sized("stbl", samples.view_of(), shape.large_boxes).view_of(), false)
+    atom("trak", atom("mdia", media.view_of()).view_of())
+}
+
+/// Lays out `samples` in chunks. The movie box has the same length wherever its offsets point, so
+/// a first pass measures it.
+priv fn make_container(samples: Vec<Vec<u8>>, shape: Shape) -> std.bytes.Bytes {
+    let media = std.bytes.Bytes.new()
+    let chunks = Vec.new<u64>()
+    let sizes = Vec.new<u64>()
+    for index in 0..samples.len() {
+        if index % shape.run == 0 {
+            for _ in 0..shape.gap {
+                media.push_byte(0xee)
+            }
+            chunks.push(media.len())
+        }
+        media.push_bytes(samples[index])
+        sizes.push(samples[index].len())
+    }
+    let other = media.len()
+    if shape.second_track {
+        media.push_str("other")
+    }
+    let header = if shape.large_boxes { 16u64 } else { 8 }
+    let start = 12 + header
+    if shape.movie_first {
+        start += movie(sizes, chunks, other, shape).len()
+    }
+    for index in 0..chunks.len() {
+        chunks[index] = chunks[index] + start
+    }
+    let built = movie(sizes, chunks, other + start, shape)
+    let file = atom("ftyp", "isom")
+    if shape.movie_first {
+        file.push_bytes(built.view_of())
+    }
+    let payload = sized("mdat", media.view_of(), shape.large_boxes)
+    if shape.open_media {
+        payload.put_u32_be(0, 0)
+    }
+    file.push_bytes(payload.view_of())
+    if !shape.movie_first {
+        file.push_bytes(built.view_of())
+    }
+    file
+}
+
+priv fn movie(sizes: [u64], chunks: [u64], other: u64, shape: Shape) -> std.bytes.Bytes {
+    let contents = track(sizes, chunks, shape)
+    if shape.second_track {
+        contents.push_bytes(track([5], [other], Shape { wide: !shape.wide }).view_of())
+    }
+    contents.push_bytes(atom("udta", atom("meta", b"\0\0\0\0").view_of()).view_of())
+    sized("moov", contents.view_of(), shape.large_boxes)
+}
+
+priv fn samples_of(encrypted: bool) -> Vec<Vec<u8>> {
+    [unhex(if encrypted { pair.1 } else { pair.0 }) for pair in sample_pairs]
+}
+
+priv fn decrypt_file(file: std.bytes.Bytes) -> Decrypted fails { BadContainer } {
+    let layout = read_layout(file.view_of())?
+    layout.decrypt<BadContainer>(file.view_of(), cipher_from_key(synthetic_key)) { => }?
+}
+
+priv fn failure(file: std.bytes.Bytes) -> str {
+    match (try decrypt_file(file)) {
+        .Ok(_) => "accepted",
+        .Err(error) => error.reason.clone(),
+    }
+}
+
+test "decrypts every container layout to the equivalent clear container" {
+    for run in 1..=5 {
+        for flags in 0..32 {
+            let shape = Shape {
+                run,
+                wide: flags % 2 == 1,
+                movie_first: flags / 2 % 2 == 1,
+                second_track: flags / 4 % 2 == 1,
+                gap: if flags / 8 % 2 == 1 { 7 } else { 0 },
+            }
+            if flags / 16 == 1 {
+                shape.open_media = !shape.second_track && shape.movie_first
+            }
+            let decrypted = decrypt_file(make_container(samples_of(true), shape))?
+            shape.open_media = false
+            let expected = make_container(samples_of(false), shape)
+            assert decrypted.bytes.view_of() == expected.view_of()
+            assert decrypted.padding_bytes == 14 + 16 + 1 + 6 + 15
+        }
+    }
+}
+
+test "grows the boxes around a constant-size table" {
+    let encrypted: Vec<Vec<u8>> = [unhex(sample_pairs[0].1), unhex(sample_pairs[2].1)]
+    let clear: Vec<Vec<u8>> = [unhex(sample_pairs[0].0), unhex(sample_pairs[2].0)]
+    for movie_first in [false, true] {
+        let shape = Shape { constant: true, movie_first, second_track: true }
+        let decrypted = decrypt_file(make_container(encrypted, shape))?
+        assert decrypted.bytes.view_of() == make_container(clear, Shape { constant: false, ..shape }).view_of()
+    }
+    // The same growth reaches boxes with a 64-bit size.
+    let large = decrypt_file(make_container(encrypted, Shape { constant: true, large_boxes: true }))?.bytes
+    let expected = make_container(clear, Shape { large_boxes: true })
+    assert large.len() == expected.len() - 8
+    assert read_layout(large.view_of())?.sample_count == 2
+}
+
+test "keeps 64-bit container sizes and updates them" {
+    let file = make_container(samples_of(true), Shape { large_boxes: true, gap: 3 })
+    let decrypted = decrypt_file(file)?.bytes
+    // Media always gets a compact header; the boxes around the tables keep theirs.
+    let expected = make_container(samples_of(false), Shape { large_boxes: true, gap: 3 })
+    assert decrypted.len() == expected.len() - 8
+    let layout = read_layout(decrypted.view_of())?
+    assert layout.sample_count == 5
+    assert layout.chunk_count == 3
+    for index in 0..5 {
+        let sample = layout.tracks[0].samples[index]
+        assert decrypted.view_of()[sample.start..sample.end] == samples_of(false)[index].view_of()
+    }
+}
+
+test "reports the sample whose ciphertext is malformed" {
+    let samples = samples_of(true)
+    samples[3][15] = samples[3][15] ^ 1
+    assert failure(make_container(samples, Shape {}))
+        == "decrypting sample 3: sample has invalid AES block length or PKCS#7 padding"
+    assert failure(make_container(samples_of(false), Shape {}))
+        == "decrypting sample 0: sample has invalid AES block length or PKCS#7 padding"
+    // A lone padding block holds no audio.
+    let empty: Vec<Vec<u8>> = [unhex("bce3c340eef596f194eeec228604fb91")]
+    assert failure(make_container(empty, Shape {})) == "decrypted audio sample is empty"
+}
+
+test "stops when the caller's check fails before a sample" {
+    let file = make_container(samples_of(true), Shape {})
+    let layout = read_layout(file.view_of())?
+    let checked = 0u64
+    let result = try {
+        let _ = layout.decrypt<Stopped>(file.view_of(), cipher_from_key(synthetic_key)) { =>
+            checked += 1
+            if checked == 3 {
+                fail Stopped {}
+            }
+        }?
+        false
+    } catch {
+        Stopped {} => true,
+        BadContainer { .. } => false,
+    }
+    assert result
+    assert checked == 3
+}
+
+@derive(Copy, Show)
+priv struct Stopped {}
+
+priv fn patched(at: str, skip: u64, value: u32) -> std.bytes.Bytes {
+    let file = make_container(samples_of(true), Shape { second_track: true })
+    let start = std.bytes.find(file.view_of(), 0, file.len(), at)
+    file.put_u32_be(start + skip, value)
+    file
+}
+
+test "refuses sample tables that cannot be rewritten safely" {
+    let prefix = "parsing sample table: "
+    assert failure(patched("stsz", 12, 6)) == "${prefix}decoding sample table: over decode: stsz"
+    assert failure(patched("stsz", 12, 4)) == "${prefix}decoding sample table: under decode: stsz"
+    assert failure(patched("stsz", 16, 0)) == "${prefix}empty sample table or zero-sized sample"
+    assert failure(patched("stsz", 16, 4096)) == "${prefix}sample lies outside media payload"
+    assert failure(patched("stsz", 0, 0x73747a32)) == "${prefix}compact sample-size tables are unsupported"
+    assert failure(patched("stsz", 0, 0x66726565)) == "${prefix}missing stsz box"
+    assert failure(patched("stsc", 0, 0x7374737a)) == "${prefix}ambiguous duplicate stsz boxes"
+    assert failure(patched("stsc", 12, 2)) == "${prefix}missing first chunk mapping"
+    assert failure(patched("stsc", 16, 0)) == "${prefix}invalid sample-to-chunk mapping"
+    assert failure(patched("stsc", 16, 9)) == "${prefix}chunk mapping exceeds sample count"
+    assert failure(patched("stsc", 16, 1)) == "${prefix}chunk mapping omits samples"
+    assert failure(patched("stco", 0, 0x66726565)) == "${prefix}expected exactly one chunk-offset table"
+    assert failure(patched("stco", 16, 20)) == "${prefix}overlapping sample ranges"
+    assert failure(patched("trak", 0, 0x66726565)) != "accepted"
+    assert failure(patched("moov", 0, 0x66726565)) == "${prefix}missing moov box"
+    assert failure(patched("mdat", 0, 0x66726565)) == "invalid file format: no mdat box found"
+}
+
+test "refuses containers with other file offsets or damaged boxes" {
+    assert failure(patched("ftyp", 0, 0x6d6f6f66)) == "unsupported offset-bearing box moof"
+    assert failure(patched("udta", 0, 0x73696478)) == "unsupported offset-bearing box sidx"
+    let file = make_container(samples_of(true), Shape {})
+    file.put_u32_be(0, 4)
+    assert failure(file) == "parsing MP4 container: invalid box size"
+    file.put_u32_be(0, 1 << 30)
+    assert failure(file) == "box extends beyond its parent"
+    // A codec box that overruns its sample entry is damage, but bytes that are no boxes at all
+    // are vendor data.
+    let entry = make_container(samples_of(true), Shape {})
+    let codec = std.bytes.find(entry.view_of(), 0, entry.len(), "esds")
+    entry.put_u32_be(codec - 4, 400)
+    assert failure(entry) == "box extends beyond its parent"
+    entry.put_u32_be(codec, 0x01020304)
+    assert failure(entry) == "accepted"
+    entry.put_u32_be(codec - 4, 3)
+    assert failure(entry) == "accepted"
+    let nested = atom("mdat", [])
+    for _ in 0..70 {
+        nested = atom("moov", nested.view_of())
+    }
+    assert failure(nested) == "parsing MP4 container: container nesting deeper than 64 levels"
+}
+
+test "survives truncated and damaged containers" {
+    let file = make_container(samples_of(true), Shape { second_track: true, movie_first: true })
+    for length in 0..file.len() {
+        let part = std.bytes.Bytes.new()
+        part.push_bytes(file.view_of()[..length])
+        assert failure(part) != "accepted"
+    }
+    for at in 0..file.len() {
+        for value in [0x00u8, 0x01, 0x7f, 0xff] {
+            let damaged = std.bytes.Bytes.new()
+            damaged.push_bytes(file.view_of()[..at])
+            damaged.push_byte(value)
+            damaged.push_bytes(file.view_of()[at + 1..])
+            let _ = try decrypt_file(damaged)
+            let _ = try inspect(damaged.view_of())
+        }
+    }
+}
+
+test "accepts what it reports as encrypted" {
+    for run in 1..=5 {
+        let file = make_container(samples_of(true), Shape { run })
+        assert inspect(file.view_of())?.encryption == .Encrypted
+        let clear = decrypt_file(file)?.bytes
+        assert inspect(clear.view_of())?.encryption == .Clear
+        assert failure(clear) != "accepted"
+    }
+}

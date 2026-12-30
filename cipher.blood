@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+namespace engine_stems_blood
+
+priv const block_len: u64 = 16
+priv const final_round: u64 = 40
+
+/// AES-128-ECB decryption with PKCS#7 padding, applied to each MP4 sample on its own. The key
+/// cannot be read back or formatted.
+pub struct Cipher {
+    priv round_keys: [u32; 44],
+    priv substitution: [u8; 256],
+    priv mixed: [u32; 256],
+}
+
+/// Doubles a field element in GF(2^8) with the AES polynomial.
+priv fn double(value: u32) -> u32 {
+    ((value << 1) ^ (if value >= 0x80 { 0x11b } else { 0 })) & 0xff
+}
+
+/// The FIPS-197 S-box, generated from multiplicative inverses and the affine transform.
+priv fn substitution_box() -> [u8; 256] {
+    let table: [u8; 256] = [0; 256]
+    let value = 1u32
+    let inverse = 1u32
+    loop {
+        value ^= double(value)
+        inverse = (inverse ^ (inverse << 1)) & 0xff
+        inverse = (inverse ^ (inverse << 2)) & 0xff
+        inverse = (inverse ^ (inverse << 4)) & 0xff
+        if inverse >= 0x80 {
+            inverse ^= 0x09
+        }
+        let spread = inverse | (inverse << 8)
+        let affine = spread ^ (spread >> 7) ^ (spread >> 6) ^ (spread >> 5) ^ (spread >> 4)
+        table[value.to_u64()] = (affine ^ 0x63).to_u8()
+        if value == 1 {
+            break
+        }
+    }
+    table[0] = 0x63
+    table
+}
+
+/// One column of InvMixColumns for a byte in the first row.
+priv fn inverse_column(value: u32) -> u32 {
+    let two = double(value)
+    let four = double(two)
+    let eight = double(four)
+    let nine = eight ^ value
+    ((eight ^ four ^ two) << 24) | (nine << 16) | ((nine ^ four) << 8) | (nine ^ two)
+}
+
+priv fn row(word: u32, shift: u32) -> u64 {
+    ((word >> shift) & 0xff).to_u64()
+}
+
+priv fn mix(table: [u32; 256], first: u32, second: u32, third: u32, fourth: u32) -> u32 {
+    table[row(first, 24)]
+        ^ std.u32.rotate_right(table[row(second, 16)], 8)
+        ^ std.u32.rotate_right(table[row(third, 8)], 16)
+        ^ std.u32.rotate_right(table[row(fourth, 0)], 24)
+}
+
+priv fn substitute(table: [u8; 256], first: u32, second: u32, third: u32, fourth: u32) -> u32 {
+    (table[row(first, 24)].to_u32() << 24)
+        | (table[row(second, 16)].to_u32() << 16)
+        | (table[row(third, 8)].to_u32() << 8)
+        | table[row(fourth, 0)].to_u32()
+}
+
+priv fn cipher_from_key(key: [u8; 16]) -> Cipher {
+    let forward = substitution_box()
+    let words: [u32; 44] = [0; 44]
+    for index in 0..4 {
+        words[index] = std.bytes.load_u32_be(key, index * 4)
+    }
+    let round_constant = 1u32
+    for index in 4..44 {
+        let word = words[index - 1]
+        if index % 4 == 0 {
+            let turned = std.u32.rotate_left(word, 8)
+            word = substitute(forward, turned, turned, turned, turned) ^ (round_constant << 24)
+            round_constant = double(round_constant)
+        }
+        words[index] = words[index - 4] ^ word
+    }
+
+    let substitution: [u8; 256] = [0; 256]
+    let mixed: [u32; 256] = [0; 256]
+    for value in 0..256 {
+        let substituted = forward[value].to_u64()
+        substitution[substituted] = value.to_u8()
+        mixed[substituted] = inverse_column(value.to_u32())
+    }
+    // The equivalent inverse cipher takes its inner round keys through InvMixColumns.
+    for index in 4..final_round {
+        let plain = substitute(forward, words[index], words[index], words[index], words[index])
+        words[index] = mix(mixed, plain, plain, plain, plain)
+    }
+    Cipher { round_keys: words, substitution, mixed }
+}
+
+/// Appends the decrypted blocks to `out`, padding included.
+priv fn decrypt_blocks(cipher: Cipher, data: [u8], mut out: std.bytes.Bytes) {
+    let keys = cipher.round_keys
+    let at = 0u64
+    while data.len() - at >= block_len {
+        let a = std.bytes.load_u32_be(data, at) ^ keys[final_round]
+        let b = std.bytes.load_u32_be(data, at + 4) ^ keys[final_round + 1]
+        let c = std.bytes.load_u32_be(data, at + 8) ^ keys[final_round + 2]
+        let d = std.bytes.load_u32_be(data, at + 12) ^ keys[final_round + 3]
+        for step in 1..10 {
+            let round = final_round - step * 4
+            let next_a = mix(cipher.mixed, a, d, c, b) ^ keys[round]
+            let next_b = mix(cipher.mixed, b, a, d, c) ^ keys[round + 1]
+            let next_c = mix(cipher.mixed, c, b, a, d) ^ keys[round + 2]
+            d = mix(cipher.mixed, d, c, b, a) ^ keys[round + 3]
+            a = next_a
+            b = next_b
+            c = next_c
+        }
+        out.push_u32_be(substitute(cipher.substitution, a, d, c, b) ^ keys[0])
+        out.push_u32_be(substitute(cipher.substitution, b, a, d, c) ^ keys[1])
+        out.push_u32_be(substitute(cipher.substitution, c, b, a, d) ^ keys[2])
+        out.push_u32_be(substitute(cipher.substitution, d, c, b, a) ^ keys[3])
+        at += block_len
+    }
+}
+
+/// Appends the clear bytes of one sample to `out`. Answers `false`, with `out` unchanged, when the
+/// ciphertext is not whole blocks or its PKCS#7 padding is malformed.
+priv fn decrypt_sample(cipher: Cipher, sample: [u8], mut out: std.bytes.Bytes) -> bool {
+    if sample.is_empty() || sample.len() % block_len != 0 {
+        return false
+    }
+    let start = out.len()
+    decrypt_blocks(cipher, sample, mut out)
+    let clear = out.view_of()
+    let padding = clear[clear.len() - 1].to_u64()
+    let valid = padding >= 1 && padding <= block_len
+    if valid {
+        for at in clear.len() - padding..clear.len() {
+            valid = valid && clear[at].to_u64() == padding
+        }
+    }
+    out.truncate(if valid { out.len() - padding } else { start })
+    valid
+}

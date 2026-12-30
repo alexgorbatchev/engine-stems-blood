@@ -1,0 +1,634 @@
+// SPDX-License-Identifier: MIT
+// Sample table validation and rewriting derived from alexgorbatchev/engine-stem-cli.
+namespace engine_stems_blood
+
+priv const deepest_nesting: u64 = 64
+priv const no_parent: u64 = std.u64.MAX
+priv const largest_compact: u64 = 0xffffffff
+
+/// One box of a parsed container, in file order. `parent` indexes the enclosing box.
+priv struct Node {
+    kind: str,
+    start: u64,
+    body: u64,
+    end: u64,
+    parent: u64,
+    /// The size field is zero, so the box runs to the end of its parent.
+    open_ended: bool,
+    /// The size field is the 64-bit one.
+    large: bool,
+}
+
+@derive(Copy)
+priv struct Extent {
+    start: u64,
+    end: u64,
+}
+
+priv struct Track {
+    sample_table: u64,
+    offsets_box: u64,
+    chunks: Vec<u64>,
+    samples: Vec<Extent>,
+}
+
+/// The validated layout of a container whose first track can be rewritten.
+pub struct Layout {
+    priv nodes: Vec<Node>,
+    priv media: Vec<Extent>,
+    priv tracks: Vec<Track>,
+    priv sizes_box: u64,
+    pub sample_count: u64,
+    pub chunk_count: u64,
+}
+
+pub struct Decrypted {
+    pub bytes: std.bytes.Bytes,
+    pub padding_bytes: u64,
+}
+
+priv struct Reader {
+    nodes: Vec<Node>,
+    /// The first box that disagrees with its parent, in file order. A malformed header anywhere
+    /// is reported ahead of it.
+    misplaced: Option<str>,
+}
+
+priv fn note(mut reader: Reader, reason: str) {
+    if reader.misplaced.is_none() {
+        reader.misplaced = .Some(reason.clone())
+    }
+}
+
+priv fn read_node(data: [u8], start: u64, parent_end: u64, parent: u64, mut reader: Reader) -> Node
+    fails { BadContainer }
+{
+    let kind = std.text.from_utf8_slice(data[start + 4..start + 8]) ?? "?"
+    let short_size = std.bytes.load_u32_be(data, start).to_u64()
+    let large = short_size == 1
+    let extra = (if large { 8u64 } else { 0 }) + (if kind == "uuid" { 16 } else { 0 })
+    let header = 8 + extra
+    if extra > data.len() - start - 8 {
+        fail BadContainer { reason: "parsing MP4 container: io: failed to fill whole buffer" }
+    }
+    let size = if large { std.bytes.load_u64_be(data, start + 8) } else { short_size }
+    if size != 0 && size < header {
+        fail BadContainer { reason: "parsing MP4 container: invalid box size" }
+    }
+    let room = parent_end - start
+    if size > std.u64.MAX - start {
+        note(mut reader, "box size overflow")
+    } else if size > room {
+        note(mut reader, "box extends beyond its parent")
+    } else if header > room {
+        note(mut reader, "box header exceeds its parent")
+    }
+    match kind {
+        "moof" | "sidx" | "iloc" | "saio" | "tfra" | "tfhd" => note(mut reader, "unsupported offset-bearing box $kind"),
+        _ => {},
+    }
+    let end = if size == 0 || size > room { parent_end } else { start + size }
+    Node { kind, start, body: std.num.min(start + header, end), end, parent, open_ended: size == 0, large }
+}
+
+priv fn has_printable_kind(data: [u8], start: u64) -> bool {
+    for byte in data[start + 4..start + 8] {
+        if byte < 0x20 || byte > 0x7e {
+            return false
+        }
+    }
+    true
+}
+
+/// QuickTime writes `meta` without the version and flags that ISO files put before its children.
+priv fn has_plain_children(data: [u8], node: Node) -> bool {
+    if node.end - node.body < 8 {
+        return false
+    }
+    let size = std.bytes.load_u32_be(data, node.body).to_u64()
+    size >= 8 && size <= node.end - node.body && has_printable_kind(data, node.body)
+}
+
+/// The fixed codec fields ahead of a sample entry's children, or `.None` when it has no room for
+/// children or an unknown layout.
+priv fn entry_prefix(data: [u8], node: Node) -> Option<u64> {
+    let skip = match node.kind {
+        "avc1" | "avc2" | "avc3" | "avc4" | "hev1" | "hvc1" | "vvc1" | "mp4v" | "vp08" | "vp09"
+        | "av01" | "dvh1" | "dvhe" | "dav1" | "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x"
+        | "encv" => 78u64,
+        "mp4a" | "ac-3" | "ec-3" | "Opus" | "samr" | "sawb" | "alac" | "fLaC" | "enca" | "ipcm"
+        | "fpcm" => match integer(data, node.body + 8, 2, node.end)? {
+            // QuickTime sound descriptions extend the ISO fields.
+            1 => 44,
+            2 => 64,
+            _ => 28,
+        },
+        _ => return .None,
+    }
+    if node.end - node.body < skip + 8 { .None } else { .Some(skip) }
+}
+
+/// The bytes before the children of a container, or `.None` for a box without children.
+priv fn child_prefix(data: [u8], node: Node) -> Option<u64> {
+    match node.kind {
+        "moov" | "trak" | "mdia" | "minf" | "stbl" | "edts" | "udta" | "moof" | "mvex" | "mfra"
+        | "meco" | "traf" | "dinf" | "tref" | "sinf" | "schi" | "iprp" | "ipco" | "ilst" | "ludt"
+        | "gmhd" | "ipro" | "sv3d" | "proj" | "wave" => .Some(0),
+        "iref" | "trep" => .Some(4),
+        "meta" => .Some(if has_plain_children(data, node) { 0 } else { 4 }),
+        "stsd" => .Some(8),
+        _ => .None,
+    }
+}
+
+priv fn read_children(data: [u8], start: u64, end: u64, parent: u64, depth: u64, mut reader: Reader)
+    fails { BadContainer }
+{
+    let at = start
+    while at <= end && end - at >= 8 {
+        let node = read_node(data, at, end, parent, mut reader)?
+        at = node.end
+        let sample_entry = parent != no_parent && reader.nodes[parent].kind == "stsd"
+        let prefix = if sample_entry { entry_prefix(data, node) } else { child_prefix(data, node) }
+        let body = node.body
+        let node_end = node.end
+        let index = reader.nodes.len()
+        reader.nodes.push(move node)
+        let .Some(skip) = prefix else { continue }
+        if sample_entry {
+            read_entry_children(data, body + skip, node_end, index, depth + 1, mut reader)
+        } else {
+            if depth >= deepest_nesting {
+                fail BadContainer { reason: "parsing MP4 container: container nesting deeper than $deepest_nesting levels" }
+            }
+            read_children(data, body + skip, node_end, index, depth + 1, mut reader)?
+        }
+    }
+}
+
+/// Reads a sample entry's children. Vendor data can sit where they belong, so bytes that do not
+/// parse as boxes leave the entry opaque.
+priv fn read_entry_children(data: [u8], start: u64, end: u64, entry: u64, depth: u64, mut reader: Reader) {
+    let misplaced = reader.misplaced.clone()
+    let boxes = depth < deepest_nesting && (try read_children(data, start, end, entry, depth, mut reader)).is_ok()
+    for index in entry + 1..reader.nodes.len() {
+        boxes = boxes && (reader.nodes[index].parent != entry || has_printable_kind(data, reader.nodes[index].start))
+    }
+    if !boxes {
+        reader.nodes.truncate(entry + 1)
+        reader.misplaced = misplaced
+    }
+}
+
+priv fn read_nodes(data: [u8]) -> Vec<Node> fails { BadContainer } {
+    let reader = Reader { nodes: [], misplaced: .None }
+    read_children(data, 0, data.len(), no_parent, 0, mut reader)?
+    if reader.misplaced is .Some(reason) {
+        fail BadContainer { reason: reason.clone() }
+    }
+    reader.nodes
+}
+
+priv fn bad_table(reason: str) -> BadContainer {
+    BadContainer { reason: "parsing sample table: $reason" }
+}
+
+priv fn children_named(nodes: Vec<Node>, parent: u64, kind: str) -> Vec<u64> {
+    let found = Vec.new()
+    for index in 0..nodes.len() {
+        if nodes[index].parent == parent && nodes[index].kind == kind {
+            found.push(index)
+        }
+    }
+    found
+}
+
+priv fn unique(nodes: Vec<Node>, parent: u64, kind: str) -> u64 fails { BadContainer } {
+    let found = children_named(nodes, parent, kind)
+    if found.is_empty() {
+        fail bad_table("missing $kind box")
+    }
+    if found.len() > 1 {
+        fail bad_table("ambiguous duplicate $kind boxes")
+    }
+    found[0]
+}
+
+/// The big-endian entries of a table box. `skip` bytes sit between the version and the count.
+priv fn table_entries(data: [u8], node: Node, skip: u64, width: u64) -> [u8] from { data }
+    fails { BadContainer }
+{
+    if node.open_ended {
+        fail bad_table("sample table needs an explicit size")
+    }
+    let contents = data[node.body..node.end]
+    let first = 8 + skip
+    if contents.len() < first {
+        fail bad_table("decoding sample table: over decode: ${node.kind}")
+    }
+    let needed = std.bytes.load_u32_be(contents, first - 4).to_u64() * width
+    let present = contents.len() - first
+    if needed > present {
+        fail bad_table("decoding sample table: over decode: ${node.kind}")
+    }
+    if needed < present {
+        fail bad_table("decoding sample table: under decode: ${node.kind}")
+    }
+    contents[first..]
+}
+
+priv fn read_sizes(data: [u8], node: Node) -> Vec<u64> fails { BadContainer } {
+    let constant = integer(data, node.body + 4, 4, node.end) ?? 0
+    let entries = table_entries(data, node, 4, if constant == 0 { 4 } else { 0 })?
+    if constant > 0 {
+        let count = std.bytes.load_u32_be(data, node.body + 8).to_u64()
+        if count > data.len() {
+            fail bad_table("invalid constant sample count or size")
+        }
+        if count == 0 {
+            fail bad_table("empty sample table or zero-sized sample")
+        }
+        return Vec.filled(count, constant)
+    }
+    let sizes = Vec.with_capacity(entries.len() / 4)
+    for index in 0..entries.len() / 4 {
+        sizes.push(std.bytes.load_u32_be(entries, index * 4).to_u64())
+    }
+    if sizes.is_empty() || sizes.contains(0) {
+        fail bad_table("empty sample table or zero-sized sample")
+    }
+    sizes
+}
+
+/// The media payload that holds `start..end`. Payloads are in file order.
+priv fn media_index(media: Vec<Extent>, start: u64, end: u64) -> Option<u64> {
+    let low = 0u64
+    let high = media.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if media[middle].end < start || (media[middle].end == start && end > start) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < media.len() && start >= media[low].start && end <= media[low].end {
+        return .Some(low)
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Mapping {
+    first_chunk: u64,
+    samples: u64,
+}
+
+priv fn read_mapping(data: [u8], node: Node, chunk_count: u64) -> Vec<Mapping> fails { BadContainer } {
+    let entries = table_entries(data, node, 0, 12)?
+    if chunk_count == 0 || entries.is_empty() || std.bytes.load_u32_be(entries, 0) != 1 {
+        fail bad_table("missing first chunk mapping")
+    }
+    let mapping: Vec<Mapping> = []
+    let previous = 0u64
+    for index in 0..entries.len() / 12 {
+        let first_chunk = std.bytes.load_u32_be(entries, index * 12).to_u64()
+        let samples = std.bytes.load_u32_be(entries, index * 12 + 4).to_u64()
+        let description = std.bytes.load_u32_be(entries, index * 12 + 8)
+        if first_chunk <= previous || first_chunk > chunk_count || samples == 0 || description == 0 {
+            fail bad_table("invalid sample-to-chunk mapping")
+        }
+        mapping.push(Mapping { first_chunk, samples })
+        previous = first_chunk
+    }
+    mapping
+}
+
+priv fn place_samples(sizes: Vec<u64>, chunks: Vec<u64>, mapping: Vec<Mapping>, media: Vec<Extent>)
+    -> Vec<Extent> fails { BadContainer }
+{
+    let samples = Vec.with_capacity<Extent>(sizes.len())
+    let rule = 0u64
+    for chunk in 0..chunks.len() {
+        while rule + 1 < mapping.len() && mapping[rule + 1].first_chunk <= chunk + 1 {
+            rule += 1
+        }
+        let count = mapping[rule].samples
+        if count > sizes.len() - samples.len() {
+            fail bad_table("chunk mapping exceeds sample count")
+        }
+        let start = chunks[chunk]
+        for _ in 0..count {
+            let size = sizes[samples.len()]
+            if size > std.u64.MAX - start {
+                fail bad_table("sample range overflow")
+            }
+            let end = start + size
+            if media_index(media, start, end).is_none() {
+                fail bad_table("sample lies outside media payload")
+            }
+            samples.push(Extent { start, end })
+            start = end
+        }
+    }
+    if samples.len() != sizes.len() {
+        fail bad_table("chunk mapping omits samples")
+    }
+    samples
+}
+
+priv fn read_track(data: [u8], nodes: Vec<Node>, trak: u64, media: Vec<Extent>) -> Track
+    fails { BadContainer }
+{
+    let mdia = unique(nodes, trak, "mdia")?
+    let minf = unique(nodes, mdia, "minf")?
+    let stbl = unique(nodes, minf, "stbl")?
+    if !children_named(nodes, stbl, "stz2").is_empty() {
+        fail bad_table("compact sample-size tables are unsupported")
+    }
+    let sizes = read_sizes(data, nodes[unique(nodes, stbl, "stsz")?])?
+    let narrow = children_named(nodes, stbl, "stco")
+    let wide = children_named(nodes, stbl, "co64")
+    if narrow.len() + wide.len() != 1 {
+        fail bad_table("expected exactly one chunk-offset table")
+    }
+    let width = if wide.is_empty() { 4u64 } else { 8 }
+    let offsets = if wide.is_empty() { narrow[0] } else { wide[0] }
+    let entries = table_entries(data, nodes[offsets], 0, width)?
+    let chunks = Vec.with_capacity<u64>(entries.len() / width)
+    for index in 0..entries.len() / width {
+        chunks.push(integer(entries, index * width, width, entries.len()) ?? 0)
+    }
+    let mapping = read_mapping(data, nodes[unique(nodes, stbl, "stsc")?], chunks.len())?
+    let samples = place_samples(sizes, chunks, mapping, media)?
+    Track { sample_table: stbl, offsets_box: offsets, chunks, samples }
+}
+
+/// Parses and validates every sample table. Fragmented files and boxes that hold their own file
+/// offsets are refused, because rewriting the media would leave those offsets stale.
+pub fn read_layout(data: [u8]) -> Layout fails { BadContainer } {
+    let nodes = read_nodes(data)?
+    let media: Vec<Extent> = []
+    for index in children_named(nodes, no_parent, "mdat") {
+        media.push(Extent { start: nodes[index].body, end: nodes[index].end })
+    }
+    if media.is_empty() {
+        fail BadContainer { reason: "invalid file format: no mdat box found" }
+    }
+    let moov = unique(nodes, no_parent, "moov")?
+    let tracks: Vec<Track> = []
+    for trak in children_named(nodes, moov, "trak") {
+        tracks.push(read_track(data, nodes, trak, media)?)
+    }
+    if tracks.is_empty() {
+        fail bad_table("no track sample tables")
+    }
+    let ranges: Vec<Extent> = []
+    for track in tracks {
+        for sample in track.samples {
+            ranges.push(sample)
+        }
+    }
+    ranges.sort_by { a, b => a.start.cmp(b.start) }
+    for index in 1..ranges.len() {
+        if ranges[index - 1].end > ranges[index].start {
+            fail bad_table("overlapping sample ranges")
+        }
+    }
+    let sizes_box = unique(nodes, tracks[0].sample_table, "stsz")?
+    let sample_count = tracks[0].samples.len()
+    let chunk_count = tracks[0].chunks.len()
+    Layout { nodes, media, tracks, sizes_box, sample_count, chunk_count }
+}
+
+/// One rewritten sample: where it was, and where its clear bytes sit in the scratch buffer.
+@derive(Copy)
+priv struct Change {
+    old: Extent,
+    clear: Extent,
+}
+
+/// Clear samples in file order, with the bytes removed up to and including each one.
+priv struct Changes {
+    items: Vec<Change>,
+    removed: Vec<u64>,
+    /// Clear lengths in sample order.
+    sizes: Vec<u64>,
+}
+
+/// The number of samples that end at or before `offset`.
+priv fn changes_before(changes: Changes, offset: u64) -> u64 {
+    let low = 0u64
+    let high = changes.items.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if changes.items[middle].old.end <= offset {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// Bytes removed from the media between `start` and `offset`.
+priv fn removed_between(changes: Changes, start: u64, offset: u64) -> u64 {
+    changes.removed[changes_before(changes, offset)] - changes.removed[changes_before(changes, start)]
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, kind: str, length: u64) {
+    if length + 8 > largest_compact {
+        out.push_u32_be(1)
+        out.push_str(kind)
+        out.push_u64_be(length + 16)
+    } else {
+        out.push_u32_be((length + 8).to_u32())
+        out.push_str(kind)
+    }
+}
+
+priv fn header_length(length: u64) -> u64 {
+    if length + 8 > largest_compact { 16 } else { 8 }
+}
+
+priv fn media_length(extent: Extent, changes: Changes) -> u64 {
+    extent.end - extent.start - removed_between(changes, extent.start, extent.end)
+}
+
+/// Every box's size before and after the rewrite, by node index.
+priv fn size_changes(layout: Layout, changes: Changes) -> (Vec<u64>, Vec<u64>) {
+    let old_sizes = Vec.with_capacity<u64>(layout.nodes.len())
+    let new_sizes = Vec.with_capacity<u64>(layout.nodes.len())
+    for node in layout.nodes {
+        old_sizes.push(node.end - node.start)
+        new_sizes.push(node.end - node.start)
+    }
+    let media = 0u64
+    for index in children_named(layout.nodes, no_parent, "mdat") {
+        let length = media_length(layout.media[media], changes)
+        media += 1
+        new_sizes[index] = header_length(length) + length
+    }
+    new_sizes[layout.sizes_box] = 20 + layout.sample_count * 4
+    for track in layout.tracks {
+        let width = if layout.nodes[track.offsets_box].kind == "co64" { 8u64 } else { 4 }
+        new_sizes[track.offsets_box] = 16 + track.chunks.len() * width
+    }
+    // A child always follows its parent, so walking backwards settles children first.
+    for back in 0..layout.nodes.len() {
+        let index = layout.nodes.len() - 1 - back
+        let parent = layout.nodes[index].parent
+        if parent != no_parent {
+            new_sizes[parent] = new_sizes[parent] + new_sizes[index] - old_sizes[index]
+        }
+    }
+    (old_sizes, new_sizes)
+}
+
+priv fn push_media(data: [u8], extent: Extent, changes: Changes, clear: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    push_header(mut out, "mdat", media_length(extent, changes))
+    let copied = extent.start
+    for index in changes_before(changes, extent.start)..changes_before(changes, extent.end) {
+        let change = changes.items[index]
+        out.push_bytes(data[copied..change.old.start])
+        out.push_bytes(clear.view_of()[change.clear.start..change.clear.end])
+        copied = change.old.end
+    }
+    out.push_bytes(data[copied..extent.end])
+}
+
+priv fn push_offsets(layout: Layout, track_index: u64, changes: Changes, new_media: Vec<u64>, mut out: std.bytes.Bytes)
+    fails { BadContainer }
+{
+    let .Some(track) = layout.tracks.get_view(track_index) else { return }
+    let wide = layout.nodes[track.offsets_box].kind == "co64"
+    let kind = if wide { "co64" } else { "stco" }
+    push_header(mut out, kind, 8 + track.chunks.len() * (if wide { 8 } else { 4 }))
+    out.push_u32_be(0)
+    out.push_u32_be(track.chunks.len().to_u32())
+    for chunk in track.chunks {
+        let .Some(index) = media_index(layout.media, chunk, chunk + 1) else {
+            fail BadContainer { reason: "chunk offset lies outside media" }
+        }
+        let start = layout.media[index].start
+        let offset = new_media[index] + (chunk - start) - removed_between(changes, start, chunk)
+        if wide {
+            out.push_u64_be(offset)
+        } else if offset > largest_compact {
+            fail BadContainer { reason: "chunk offset exceeds stco capacity; co64 input required" }
+        } else {
+            out.push_u32_be(offset.to_u32())
+        }
+    }
+}
+
+priv fn push_sizes(changes: Changes, mut out: std.bytes.Bytes) {
+    push_header(mut out, "stsz", 12 + changes.sizes.len() * 4)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(changes.sizes.len().to_u32())
+    for size in changes.sizes {
+        out.push_u32_be(size.to_u32())
+    }
+}
+
+/// Payload starts of the rewritten media boxes.
+priv fn new_media_starts(layout: Layout, changes: Changes, new_sizes: Vec<u64>) -> Vec<u64> {
+    let starts = Vec.new<u64>()
+    let position = 0u64
+    for index in 0..layout.nodes.len() {
+        if layout.nodes[index].parent != no_parent {
+            continue
+        }
+        if layout.nodes[index].kind == "mdat" {
+            starts.push(position + header_length(media_length(layout.media[starts.len()], changes)))
+        }
+        position += new_sizes[index]
+    }
+    starts
+}
+
+priv fn track_of_offsets(layout: Layout, index: u64) -> Option<u64> {
+    for track in 0..layout.tracks.len() {
+        if layout.tracks[track].offsets_box == index {
+            return .Some(track)
+        }
+    }
+    .None
+}
+
+/// Copies the container, replacing media, the first track's sizes, and every chunk-offset table,
+/// and updating the sizes of the boxes around them.
+priv fn rewrite(data: [u8], layout: Layout, changes: Changes, clear: std.bytes.Bytes) -> std.bytes.Bytes
+    fails { BadContainer }
+{
+    let (old_sizes, new_sizes) = size_changes(layout, changes)
+    let new_media = new_media_starts(layout, changes, new_sizes)
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let copied = 0u64
+    let media = 0u64
+    for index in 0..layout.nodes.len() {
+        let start = layout.nodes[index].start
+        let end = layout.nodes[index].end
+        if layout.nodes[index].parent == no_parent && layout.nodes[index].kind == "mdat" {
+            out.push_bytes(data[copied..start])
+            push_media(data, layout.media[media], changes, clear, mut out)
+            media += 1
+            copied = end
+        } else if index == layout.sizes_box {
+            out.push_bytes(data[copied..start])
+            push_sizes(changes, mut out)
+            copied = end
+        } else if track_of_offsets(layout, index) is .Some(track) {
+            out.push_bytes(data[copied..start])
+            push_offsets(layout, track, changes, new_media, mut out)?
+            copied = end
+        } else if new_sizes[index] != old_sizes[index] && !layout.nodes[index].open_ended {
+            let size = new_sizes[index]
+            if layout.nodes[index].large {
+                out.push_bytes(data[copied..start + 8])
+                out.push_u64_be(size)
+                copied = start + 16
+            } else if size > largest_compact {
+                fail BadContainer { reason: "box size overflow" }
+            } else {
+                out.push_bytes(data[copied..start])
+                out.push_u32_be(size.to_u32())
+                copied = start + 4
+            }
+        }
+    }
+    out.push_bytes(data[copied..])
+    out
+}
+
+/// Decrypts the first track of the container that `layout` was read from. Other tracks, opaque
+/// boxes, and gaps between samples are preserved. `before_sample` runs ahead of every sample; its
+/// failure stops the work.
+pub fn Layout.decrypt<E>(layout: Layout, data: [u8], cipher: Cipher, before_sample: () -> () from { before_sample } fails E)
+    -> Decrypted fails { BadContainer, E }
+{
+    let clear = std.bytes.Bytes.with_capacity(data.len())
+    let changes = Changes { items: [], removed: [0], sizes: [] }
+    let samples = layout.tracks[0].samples.view_of()
+    for index in 0..samples.len() {
+        before_sample()?
+        let old = samples[index]
+        let start = clear.len()
+        if !decrypt_sample(cipher, data[old.start..old.end], mut clear) {
+            fail BadContainer { reason: "decrypting sample $index: sample has invalid AES block length or PKCS#7 padding" }
+        }
+        if clear.len() == start {
+            fail BadContainer { reason: "decrypted audio sample is empty" }
+        }
+        changes.items.push(Change { old, clear: Extent { start, end: clear.len() } })
+        changes.sizes.push(clear.len() - start)
+    }
+    changes.items.sort_by { a, b => a.old.start.cmp(b.old.start) }
+    let padding_bytes = 0u64
+    for change in changes.items {
+        padding_bytes += (change.old.end - change.old.start) - (change.clear.end - change.clear.start)
+        changes.removed.push(padding_bytes)
+    }
+    Decrypted { bytes: rewrite(data, layout, changes, clear)?, padding_bytes }
+}

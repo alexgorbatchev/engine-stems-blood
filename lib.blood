@@ -11,16 +11,20 @@ pub struct Metadata {
     pub moov_size: u64,
     pub sample_count: u64,
     pub chunk_count: u64,
-    pub sample_format: SampleFormat,
+    pub encryption: Encryption,
     pub channel_count: u64,
     pub sample_rate: u64,
 }
 
+/// What the first track's samples show about Engine DJ encryption, which stores every sample as
+/// whole AES blocks and lists each size.
 @derive(Copy, Eq, Show)
-pub enum SampleFormat {
-    EngineStereo,
-    Unrecognized,
-    InsufficientData,
+pub enum Encryption {
+    /// At least one sample is not whole AES blocks, so decryption would refuse it.
+    Clear,
+    Encrypted,
+    /// Too few samples to tell, or one constant size that uncompressed audio can also have.
+    Undetermined,
 }
 
 @derive(Show)
@@ -123,22 +127,40 @@ priv fn first_audible_offset(data: [u8], chunks: Table, mapping: Table, first_si
     .None
 }
 
-priv fn sample_format(data: [u8], media: BoxRange, sizes: Table, constant_size: u64, chunks: Table, mapping: Table) -> SampleFormat {
-    if sizes.count < 2 {
-        return .InsufficientData
-    }
-    let first_size = if constant_size == 0 { integer(data, sizes.start, 4, sizes.end) ?? 0 } else { constant_size }
-    let size = if constant_size == 0 { integer(data, sizes.start + 4, 4, sizes.end) ?? 0 } else { constant_size }
+/// A clear Engine AAC track starts its first audible frame with one of these element headers.
+priv fn has_clear_marker(data: [u8], media: BoxRange, first_size: u64, size: u64, chunks: Table, mapping: Table) -> bool {
     let .Some(offset) = first_audible_offset(data, chunks, mapping, first_size) else {
-        return .InsufficientData
+        return false
     }
-    if size < 16 || offset < media.body || offset > media.end || size > media.end - offset {
-        return .InsufficientData
+    if offset < media.body || offset > media.end || size == 0 || size > media.end - offset {
+        return false
     }
-    match data[offset] {
-        0x20 | 0x21 => .EngineStereo,
-        _ => .Unrecognized,
+    data[offset] == 0x20 || data[offset] == 0x21
+}
+
+/// Sizes that all fit whole blocks by chance become implausible at this many samples, even when
+/// a sample starts like clear audio.
+priv const conclusive_samples: u64 = 8
+
+priv fn encryption(data: [u8], media: BoxRange, sizes: Table, constant_size: u64, chunks: Table, mapping: Table) -> Encryption {
+    if constant_size > 0 {
+        return if sizes.count > 0 && constant_size % 16 != 0 { .Clear } else { .Undetermined }
     }
+    for index in 0..sizes.count {
+        let size = integer(data, sizes.start + index * 4, 4, sizes.end) ?? 0
+        if size == 0 || size % 16 != 0 {
+            return .Clear
+        }
+    }
+    if sizes.count < 2 {
+        return .Undetermined
+    }
+    let first_size = integer(data, sizes.start, 4, sizes.end) ?? 0
+    let second_size = integer(data, sizes.start + 4, 4, sizes.end) ?? 0
+    if sizes.count < conclusive_samples && has_clear_marker(data, media, first_size, second_size, chunks, mapping) {
+        return .Undetermined
+    }
+    .Encrypted
 }
 
 pub fn inspect(data: [u8]) -> Metadata fails { BadContainer } {
@@ -172,7 +194,7 @@ pub fn inspect(data: [u8]) -> Metadata fails { BadContainer } {
         moov_size: moov.end - moov.start,
         sample_count: sizes.count,
         chunk_count: chunks.count,
-        sample_format: sample_format(data, mdat, sizes, constant_size, chunks, mapping),
+        encryption: encryption(data, mdat, sizes, constant_size, chunks, mapping),
         channel_count: 8,
         sample_rate: 44100,
     }

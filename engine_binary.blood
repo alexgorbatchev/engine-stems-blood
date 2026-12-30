@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: MIT
+// Key initializer layout derived from alexgorbatchev/engine-stem-cli.
+namespace engine_stems_blood
+
+/// Why an Engine DJ binary supplied no cipher.
+@derive(Show)
+pub struct UnsupportedBinary {
+    pub reason: str,
+}
+
+priv const zero_register: u64 = 31
+priv const stack_reach: u64 = 256
+priv const instruction_len: u64 = 4
+/// An initializer reaches its first call within this many bytes.
+priv const initializer_reach: u64 = 1024
+/// The initializer names its key object within this many bytes of that call.
+priv const reference_reach: u64 = 256
+/// The key argument is formed within this many bytes before the import call.
+priv const argument_reach: u64 = 48
+
+priv fn little(data: [u8], start: u64, width: u64) -> Option<u64> {
+    if start > data.len() || width > data.len() - start {
+        return .None
+    }
+    let value = 0u64
+    for index in 0..width {
+        value |= data[start + index].to_u64() << (index * 8)
+    }
+    .Some(value)
+}
+
+priv fn span(data: [u8], start: u64, length: u64) -> Option<[u8]> from { data } {
+    if start > data.len() || length > data.len() - start {
+        return .None
+    }
+    .Some(data[start..start + length])
+}
+
+/// The low `width` bits of `value` as a two's complement number, widened to 64 bits.
+priv fn sign_extend(value: u64, width: u64) -> u64 {
+    let sign = 1u64 << (width - 1)
+    std.u64.wrapping_sub(value ^ sign, sign)
+}
+
+@derive(Copy)
+priv struct MachSection {
+    address: u64,
+    size: u64,
+    offset: u64,
+    kind: u64,
+    first_entry: u64,
+    entry_size: u64,
+}
+
+@derive(Copy)
+priv struct TableRange {
+    offset: u64,
+    count: u64,
+}
+
+priv struct Image {
+    text: Option<MachSection>,
+    /// Addresses of the stubs that call the imported AES initializer.
+    initializer_stubs: Vec<u64>,
+}
+
+priv struct Commands {
+    text: Option<MachSection>,
+    stubs: Vec<MachSection>,
+    symbols: Option<TableRange>,
+    strings: TableRange,
+    indirect: Option<TableRange>,
+}
+
+priv fn read_section(data: [u8], at: u64) -> Option<MachSection> {
+    .Some(MachSection {
+        address: little(data, at + 32, 8)?,
+        size: little(data, at + 40, 8)?,
+        offset: little(data, at + 48, 4)?,
+        kind: little(data, at + 64, 4)? & 0xff,
+        first_entry: little(data, at + 68, 4)?,
+        entry_size: little(data, at + 72, 4)?,
+    })
+}
+
+priv fn has_name(field: [u8], name: str) -> bool {
+    let bytes: [u8] = name
+    std.bytes.starts_with(field, bytes) && (field.len() == bytes.len() || field[bytes.len()] == 0)
+}
+
+priv fn read_commands(data: [u8]) -> Commands fails { UnsupportedBinary } {
+    let count = little(data, 16, 4) ?? 0
+    let total = little(data, 20, 4) ?? 0
+    let .Some(area) = span(data, 32, total) else {
+        fail UnsupportedBinary { reason: "Invalid Mach-O load command table size" }
+    }
+    let commands = Commands {
+        text: .None,
+        stubs: [],
+        symbols: .None,
+        strings: TableRange { offset: 0, count: 0 },
+        indirect: .None,
+    }
+    let at = 0u64
+    for _ in 0..count {
+        let .Some(kind) = little(area, at, 4) else {
+            fail UnsupportedBinary { reason: "Invalid Mach-O load command header" }
+        }
+        let .Some(size) = little(area, at + 4, 4) else {
+            fail UnsupportedBinary { reason: "Invalid Mach-O load command header" }
+        }
+        if size < 8 || size > area.len() - at {
+            fail UnsupportedBinary { reason: "Invalid Mach-O load command size" }
+        }
+        let command = area[at..at + size]
+        let least = match kind {
+            0x19 => 72u64,
+            0x02 => 24,
+            0x0b => 80,
+            _ => 8,
+        }
+        if size < least {
+            fail UnsupportedBinary { reason: "Invalid Mach-O command size" }
+        }
+        match kind {
+            0x19 => read_segment(command, mut commands)?,
+            0x02 => {
+                commands.symbols = .Some(TableRange {
+                    offset: little(command, 8, 4) ?? 0,
+                    count: little(command, 12, 4) ?? 0,
+                })
+                commands.strings = TableRange {
+                    offset: little(command, 16, 4) ?? 0,
+                    count: little(command, 20, 4) ?? 0,
+                }
+            },
+            0x0b => {
+                commands.indirect = .Some(TableRange {
+                    offset: little(command, 56, 4) ?? 0,
+                    count: little(command, 60, 4) ?? 0,
+                })
+            },
+            _ => {},
+        }
+        at += size
+    }
+    commands
+}
+
+priv fn read_segment(command: [u8], mut commands: Commands) fails { UnsupportedBinary } {
+    let count = little(command, 64, 4) ?? 0
+    if count > (command.len() - 72) / 80 {
+        fail UnsupportedBinary { reason: "Invalid Mach-O number of sections" }
+    }
+    for index in 0..count {
+        let at = 72 + index * 80
+        let .Some(section) = read_section(command, at) else { continue }
+        if commands.text.is_none() && has_name(command[at..at + 16], "__text") {
+            commands.text = .Some(section)
+        }
+        // Only symbol stubs can be the target of a direct call.
+        if section.kind == 0x08 && section.entry_size > 0 {
+            commands.stubs.push(section)
+        }
+    }
+}
+
+priv fn read_image(data: [u8]) -> Image fails { UnsupportedBinary } {
+    if data.len() < 32 {
+        fail UnsupportedBinary { reason: "parsing Engine DJ Mach-O binary: Invalid Mach-O header size or alignment" }
+    }
+    if little(data, 0, 4) != .Some(0xfeedfacf) {
+        fail UnsupportedBinary { reason: "parsing Engine DJ Mach-O binary: Unsupported Mach-O header" }
+    }
+    if little(data, 4, 4) != .Some(0x0100000c) {
+        fail UnsupportedBinary { reason: "unsupported Engine DJ architecture; select a macOS binary with an ARM64 slice (Engine DJ Desktop, verified against 5.1.0)" }
+    }
+    let commands = read_commands(data)?
+    let .Some(symbols) = commands.symbols else {
+        fail UnsupportedBinary { reason: "Engine DJ binary is missing import tables" }
+    }
+    let .Some(symbol_table) = span(data, symbols.offset, symbols.count * 16) else {
+        fail UnsupportedBinary { reason: "Invalid Mach-O symbol table offset or size" }
+    }
+    let .Some(strings) = span(data, commands.strings.offset, commands.strings.count) else {
+        fail UnsupportedBinary { reason: "Invalid Mach-O string table offset or size" }
+    }
+    let .Some(indirect) = commands.indirect else {
+        fail UnsupportedBinary { reason: "Engine DJ binary is missing import tables" }
+    }
+    let .Some(indirect_table) = span(data, indirect.offset, indirect.count * 4) else {
+        fail UnsupportedBinary { reason: "Invalid Mach-O indirect symbol offset or count" }
+    }
+
+    let initializer_stubs = Vec.new()
+    for section in commands.stubs {
+        let count = section.size / section.entry_size
+        if section.first_entry > indirect.count || count > indirect.count - section.first_entry {
+            fail UnsupportedBinary { reason: "invalid indirect symbol index: Invalid Mach-O indirect symbol index or count" }
+        }
+        for index in 0..count {
+            let symbol = little(indirect_table, (section.first_entry + index) * 4, 4) ?? 0
+            let .Some(name) = little(symbol_table, symbol * 16, 4) else { continue }
+            if name < strings.len() && has_name(strings[name..], "_av_aes_init") {
+                initializer_stubs.push(std.u64.wrapping_add(section.address, index * section.entry_size))
+            }
+        }
+    }
+    if initializer_stubs.is_empty() {
+        fail UnsupportedBinary { reason: "Engine DJ binary has no av_aes_init import" }
+    }
+    Image { text: commands.text, initializer_stubs }
+}
+
+priv fn arm64_slice(data: [u8]) -> [u8] from { data } fails { UnsupportedBinary } {
+    if data.len() < 8 || std.bytes.load_u32_be(data, 0) != 0xcafebabe {
+        return data
+    }
+    let count = std.bytes.load_u32_be(data, 4).to_u64()
+    if count > (data.len() - 8) / 20 {
+        return data
+    }
+    for index in 0..count {
+        let at = 8 + index * 20
+        if std.bytes.load_u32_be(data, at) == 0x0100000c {
+            let offset = std.bytes.load_u32_be(data, at + 8).to_u64()
+            let size = std.bytes.load_u32_be(data, at + 12).to_u64()
+            let .Some(slice) = span(data, offset, size) else {
+                fail UnsupportedBinary { reason: "reading the ARM64 slice: Invalid fat arch offset or size" }
+            }
+            return slice
+        }
+    }
+    fail UnsupportedBinary { reason: "Engine DJ binary has no ARM64 slice" }
+}
+
+/// Little-endian instruction word at a multiple of four inside `text`.
+priv fn word_at(text: [u8], at: u64) -> u64 {
+    text[at].to_u64()
+        | (text[at + 1].to_u64() << 8)
+        | (text[at + 2].to_u64() << 16)
+        | (text[at + 3].to_u64() << 24)
+}
+
+/// `length` bits of `word` starting at bit `low`.
+priv fn bits(word: u64, low: u64, length: u64) -> u64 {
+    (word >> low) & ((1u64 << length) - 1)
+}
+
+priv fn is_call(word: u64) -> bool {
+    bits(word, 26, 6) == 0b100101
+}
+
+/// Decodes an ADRP and ADD pair that forms the address of a global object.
+priv fn global_address(text: [u8], at: u64, address: u64) -> Option<u64> {
+    if text.len() < 8 || at > text.len() - 8 {
+        return .None
+    }
+    let page = word_at(text, at)
+    let add = word_at(text, at + instruction_len)
+    let register = bits(page, 0, 5)
+    if page & 0x9f000000 != 0x90000000 || add & 0x7f800000 != 0x11000000 {
+        return .None
+    }
+    if bits(add, 0, 5) != register || bits(add, 5, 5) != register {
+        return .None
+    }
+    let pages = sign_extend((bits(page, 5, 19) << 2) | bits(page, 29, 2), 21) << 12
+    let base = std.u64.wrapping_add(address - address % 4096, pages)
+    .Some(std.u64.wrapping_add(base, bits(add, 10, 12) << (bits(add, 22, 1) * 12)))
+}
+
+/// The value an ARM64 logical instruction encodes in its `N:immr:imms` fields.
+priv fn logical_immediate(word: u64) -> Option<u64> {
+    let wide = bits(word, 31, 1) == 1
+    let selector = bits(word, 22, 1)
+    if selector == 1 && !wide {
+        return .None
+    }
+    let rotation = bits(word, 16, 6)
+    let ones = bits(word, 10, 6)
+    let length = if selector == 1 { 64u64 } else {
+        let size = 32u64
+        while size >= 2 && ones & size != 0 {
+            size /= 2
+        }
+        size
+    }
+    if length < 2 {
+        return .None
+    }
+    let run = (ones & (length - 1)) + 1
+    if run == length {
+        return .None
+    }
+    let turn = rotation & (length - 1)
+    let element = (1u64 << run) - 1
+    if turn > 0 {
+        let kept = if length == 64 { std.u64.MAX } else { (1u64 << length) - 1 }
+        element = ((element >> turn) | (element << (length - turn))) & kept
+    }
+    let value = element
+    let filled = length
+    while filled < 64 {
+        value |= value << filled
+        filled *= 2
+    }
+    .Some(if wide { value } else { value & 0xffffffff })
+}
+
+/// Whether an instruction loads a constant, which is how an initializer starts.
+priv fn moves_immediate(word: u64) -> bool {
+    let wide_move = bits(word, 23, 6) == 0b100101 && (bits(word, 29, 2) == 0 || bits(word, 29, 2) == 2)
+    let logical = bits(word, 23, 6) == 0b100100 && bits(word, 29, 2) == 1
+    wide_move || (logical && bits(word, 5, 5) == zero_register)
+}
+
+/// What straight-line code has done to its registers and the first bytes of its stack frame.
+/// A register or stack slot without a known value holds `.None`.
+priv struct Machine {
+    registers: [Option<u64>; 32],
+    stack: [Option<u64>; 256],
+    byte_writes: [u8; 256],
+}
+
+priv fn read_register(machine: Machine, index: u64) -> Option<u64> {
+    if index == zero_register { .Some(0) } else { machine.registers[index] }
+}
+
+priv fn write_register(mut machine: Machine, index: u64, value: Option<u64>) {
+    // Register 31 is the zero register or the stack pointer; neither keeps a result here.
+    if index != zero_register {
+        machine.registers[index] = value
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Arithmetic {
+    Add,
+    Subtract,
+    ExclusiveOr,
+}
+
+priv fn combine(operation: Arithmetic, left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    let a = left?
+    let b = right?
+    .Some(match operation {
+        .Add => std.u64.wrapping_add(a, b),
+        .Subtract => std.u64.wrapping_sub(a, b),
+        .ExclusiveOr => a ^ b,
+    })
+}
+
+/// ADD, SUB, SUBS, EOR, and ORR from the zero register, with an immediate operand.
+/// Answers `false` for every other encoding in the class.
+priv fn step_immediate(mut machine: Machine, word: u64) -> bool {
+    let target = bits(word, 0, 5)
+    let source = bits(word, 5, 5)
+    let operation = bits(word, 29, 2)
+    match bits(word, 23, 6) {
+        0b100101 => {
+            let shift = bits(word, 21, 2) * 16
+            if operation == 1 || operation == 3 || (bits(word, 31, 1) == 0 && shift > 16) {
+                return false
+            }
+            let value = bits(word, 5, 16) << shift
+            write_register(mut machine, target, .Some(if operation == 0 { value ^ std.u64.MAX } else { value }))
+            true
+        },
+        0b100100 => {
+            let .Some(value) = logical_immediate(word) else { return false }
+            match operation {
+                1 => write_register(mut machine, target, if source == zero_register { .Some(value) } else { .None }),
+                2 => write_register(mut machine, target, combine(.ExclusiveOr, read_register(machine, source), .Some(value))),
+                _ => return false,
+            }
+            true
+        },
+        0b100010 => {
+            if operation == 1 {
+                return false
+            }
+            let value = bits(word, 10, 12) << (bits(word, 22, 1) * 12)
+            // Register 31 is the stack pointer here, whose value is unknown.
+            let left: Option<u64> = if source == zero_register { .None } else { machine.registers[source] }
+            let kind: Arithmetic = if operation == 0 { .Add } else { .Subtract }
+            write_register(mut machine, target, combine(kind, left, .Some(value)))
+            true
+        },
+        _ => false,
+    }
+}
+
+/// The same operations with a register operand.
+priv fn step_register(mut machine: Machine, word: u64) -> bool {
+    let target = bits(word, 0, 5)
+    let source = bits(word, 5, 5)
+    let operand = bits(word, 16, 5)
+    let amount = bits(word, 10, 6)
+    let operation = bits(word, 29, 2)
+    let wide = bits(word, 31, 1) == 1
+    match bits(word, 24, 5) {
+        0b01010 => {
+            if bits(word, 21, 1) == 1 || (!wide && amount >= 32) {
+                return false
+            }
+            let plain = bits(word, 22, 2) == 0 && amount == 0
+            let right: Option<u64> = if plain { read_register(machine, operand) } else { .None }
+            match operation {
+                1 => write_register(mut machine, target, if source == zero_register { right } else { .None }),
+                2 => write_register(mut machine, target, combine(.ExclusiveOr, read_register(machine, source), right)),
+                _ => return false,
+            }
+            true
+        },
+        0b01011 => {
+            if operation == 1 {
+                return false
+            }
+            let kind: Arithmetic = if operation == 0 { .Add } else { .Subtract }
+            if bits(word, 21, 1) == 0 {
+                if bits(word, 22, 2) == 3 || (!wide && amount >= 32) {
+                    return false
+                }
+                let plain = bits(word, 22, 2) == 0 && amount == 0
+                let right: Option<u64> = if plain { read_register(machine, operand) } else { .None }
+                write_register(mut machine, target, combine(kind, read_register(machine, source), right))
+                return true
+            }
+            let extension = bits(word, 13, 3)
+            let shift = bits(word, 10, 3)
+            if bits(word, 22, 2) != 0 || shift > 4 {
+                return false
+            }
+            let plain = shift == 0 && (extension == 2 || (extension == 3 && wide))
+            let right: Option<u64> = if plain { read_register(machine, operand) } else { .None }
+            let left: Option<u64> = if source == zero_register { .None } else { machine.registers[source] }
+            write_register(mut machine, target, combine(kind, left, right))
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Byte, word, and doubleword loads and stores. Only an unsigned offset from the stack pointer
+/// reaches the modelled frame; every other address leaves it alone.
+priv fn step_memory(mut machine: Machine, word: u64) -> bool {
+    let size = bits(word, 30, 2)
+    let operation = bits(word, 22, 2)
+    let target = bits(word, 0, 5)
+    if bits(word, 24, 6) == 0b011000 {
+        write_register(mut machine, target, .None)
+        return size <= 1
+    }
+    if size == 1 || operation > 1 {
+        return false
+    }
+    let loads = operation == 1
+    let slot: Option<u64> = match bits(word, 24, 6) {
+        0b111001 => {
+            let offset = bits(word, 10, 12) << size
+            if bits(word, 5, 5) == zero_register && offset < stack_reach { .Some(offset) } else { .None }
+        },
+        0b111000 => {
+            let mode = bits(word, 10, 2)
+            let indexed = bits(word, 21, 1) == 0 && (mode == 1 || mode == 3)
+            let by_register = bits(word, 21, 1) == 1 && mode == 2 && bits(word, 14, 1) == 1
+            if !indexed && !by_register {
+                return false
+            }
+            .None
+        },
+        _ => return false,
+    }
+    if loads {
+        let loaded: Option<u64> = .None
+        if slot is .Some(at) && machine.stack[at] is .Some(value) {
+            loaded = .Some(if size == 0 { value & 0xff } else { value })
+        }
+        write_register(mut machine, target, loaded)
+        return true
+    }
+    let .Some(at) = slot else { return true }
+    let .Some(value) = read_register(machine, target) else { return false }
+    if size == 0 {
+        machine.stack[at] = .Some(value & 0xff)
+        if machine.byte_writes[at] < 2 {
+            machine.byte_writes[at] += 1
+        }
+    } else {
+        machine.stack[at] = .Some(value)
+    }
+    true
+}
+
+priv fn step(mut machine: Machine, word: u64) -> bool {
+    if bits(word, 26, 3) == 0b100 {
+        return step_immediate(mut machine, word)
+    }
+    if bits(word, 25, 3) == 0b101 {
+        return step_register(mut machine, word)
+    }
+    // Vector registers are not modelled.
+    if bits(word, 27, 1) == 1 && bits(word, 25, 1) == 0 && bits(word, 26, 1) == 0 {
+        return step_memory(mut machine, word)
+    }
+    false
+}
+
+/// The first 16 stack bytes that were each written at least twice, encoded and then decoded, and
+/// are followed by a zero byte.
+priv fn decoded_bytes(machine: Machine) -> Option<[u8; 16]> {
+    for start in 0..stack_reach - block_len {
+        let end = start + block_len
+        if machine.byte_writes[end] == 0 || machine.stack[end] != .Some(0) {
+            continue
+        }
+        let key: [u8; 16] = [0; 16]
+        let complete = true
+        for index in 0..block_len {
+            complete = complete && machine.byte_writes[start + index] >= 2
+            key[index] = (machine.stack[start + index] ?? 0).to_u8()
+        }
+        if complete {
+            return .Some(key)
+        }
+    }
+    .None
+}
+
+/// Evaluates the straight-line code in `text[start..call]` and answers the bytes it decoded in
+/// place on the stack. Unsupported instructions and unknown stored values end the attempt.
+priv fn initializer_key(text: [u8], start: u64, call: u64) -> Option<[u8; 16]> {
+    let machine = Machine { registers: [.None; 32], stack: [.None; 256], byte_writes: [0; 256] }
+    let at = start
+    while at < call {
+        if !step(mut machine, word_at(text, at)) {
+            return .None
+        }
+        at += instruction_len
+    }
+    decoded_bytes(machine)
+}
+
+/// The global objects whose addresses are formed just before a call to the AES initializer.
+priv fn key_objects(text: [u8], base: u64, stubs: Vec<u64>) -> Vec<u64> {
+    let objects = Vec.new()
+    for index in 0..text.len() / instruction_len {
+        let at = index * instruction_len
+        let word = word_at(text, at)
+        if !is_call(word) {
+            continue
+        }
+        let address = std.u64.wrapping_add(base, at)
+        let target = std.u64.wrapping_add(address, sign_extend(bits(word, 0, 26), 26) << 2)
+        if !stubs.contains(target) {
+            continue
+        }
+        let before = if at > argument_reach { at - argument_reach } else { 0 }
+        while before < at {
+            if global_address(text, before, std.u64.wrapping_add(base, before)) is .Some(object) {
+                objects.push(object)
+            }
+            before += instruction_len
+        }
+    }
+    objects
+}
+
+priv fn references_object(text: [u8], base: u64, call: u64, objects: Vec<u64>) -> bool {
+    let at = call
+    while at - call < reference_reach && at < text.len() {
+        if global_address(text, at, std.u64.wrapping_add(base, at)) is .Some(object) && objects.contains(object) {
+            return true
+        }
+        at += instruction_len
+    }
+    false
+}
+
+priv fn find_key(data: [u8]) -> [u8; 16] fails { UnsupportedBinary } {
+    let slice = arm64_slice(data)?
+    let image = read_image(slice)?
+    let .Some(section) = image.text else {
+        fail UnsupportedBinary { reason: "Engine DJ binary is missing __text" }
+    }
+    let .Some(section_text) = span(slice, section.offset, section.size) else {
+        fail UnsupportedBinary { reason: "reading Engine DJ instructions" }
+    }
+    let text = section_text[..section_text.len() - section_text.len() % instruction_len]
+
+    // The initializer must name, after building its stack bytes, the same object that a caller
+    // passes to the imported AES initializer.
+    let objects = key_objects(text, section.address, image.initializer_stubs)
+    let found: Option<[u8; 16]> = .None
+    let previous_call: Option<u64> = .None
+    for index in 0..text.len() / instruction_len {
+        let call = index * instruction_len
+        if !is_call(word_at(text, call)) {
+            continue
+        }
+        let first = if previous_call is .Some(at) { at + instruction_len } else { 0 }
+        previous_call = .Some(call)
+        if !references_object(text, section.address, call, objects) {
+            continue
+        }
+        if call - first >= initializer_reach {
+            first = call + instruction_len - initializer_reach
+        }
+        while first < call {
+            if moves_immediate(word_at(text, first)) && initializer_key(text, first, call) is .Some(candidate) {
+                if found is .Some(known) && !std.bytes.eq(known, candidate) {
+                    fail UnsupportedBinary { reason: "ambiguous Engine DJ key initializers" }
+                }
+                found = .Some(candidate)
+            }
+            first += instruction_len
+        }
+    }
+    let .Some(key) = found else {
+        fail UnsupportedBinary { reason: "no supported Engine DJ AES key initializer found. This build extracts the stack-constructed key (XOR or subtract byte deobfuscation) used by Engine DJ Desktop, verified against version 5.1.0. A different or newer key layout is not yet supported; please report the Engine DJ version." }
+    }
+    key
+}
+
+/// Reads the stems cipher from the contents of an Engine DJ macOS binary. The binary is decoded,
+/// never executed. Unknown and ambiguous initializer layouts are refused.
+pub fn Cipher.from_engine_binary(binary: [u8]) -> Cipher fails { UnsupportedBinary } {
+    cipher_from_key(find_key(binary)?)
+}

@@ -52,6 +52,19 @@ priv fn make_file(variable_sizes: bool, wide_offset: bool, first_audio_byte: u8)
     file
 }
 
+/// A container whose samples have the given sizes and all start with `first_byte`.
+priv fn file_with_sizes(sizes: [u64], constant: bool, first_byte: u8) -> std.bytes.Bytes {
+    let samples: Vec<Vec<u8>> = []
+    for size in sizes {
+        let sample = Vec.filled<u8>(size, 0)
+        if size > 0 {
+            sample[0] = first_byte
+        }
+        samples.push(move sample)
+    }
+    make_container(samples, Shape { constant })
+}
+
 test "reads variable-size samples at 32-bit chunk offsets" {
     let file = make_file(true, false, 0x20)
     let metadata = inspect(file.view_of())?
@@ -62,7 +75,7 @@ test "reads variable-size samples at 32-bit chunk offsets" {
     assert metadata.moov_size == file.len() - 48
     assert metadata.sample_count == 2
     assert metadata.chunk_count == 1
-    assert metadata.sample_format == .EngineStereo
+    assert metadata.encryption == .Clear
 }
 
 test "reads constant-size samples at 64-bit chunk offsets" {
@@ -70,13 +83,27 @@ test "reads constant-size samples at 64-bit chunk offsets" {
     let metadata = inspect(file.view_of())?
     assert metadata.sample_count == 2
     assert metadata.chunk_count == 1
-    assert metadata.sample_format == .EngineStereo
+    assert metadata.encryption == .Clear
 }
 
-test "flags an unrecognized Engine sample marker" {
-    let file = make_file(true, true, 0x00)
-    let metadata = inspect(file.view_of())?
-    assert metadata.sample_format == .Unrecognized
+test "audio with a partial AES block is clear whatever its first byte" {
+    for first_byte in [0x20u8, 0x21, 0x00, 0xde] {
+        assert inspect(file_with_sizes([16, 32, 47], false, first_byte).view_of())?.encryption == .Clear
+        assert inspect(file_with_sizes([24, 24], true, first_byte).view_of())?.encryption == .Clear
+    }
+}
+
+test "whole AES blocks in every listed sample are encrypted" {
+    assert inspect(file_with_sizes([16, 32, 48], false, 0xde).view_of())?.encryption == .Encrypted
+    // One ciphertext in 128 starts like clear audio, so the marker alone cannot settle it.
+    assert inspect(file_with_sizes([16, 32, 48], false, 0x20).view_of())?.encryption == .Undetermined
+    assert inspect(file_with_sizes([16, 32, 48, 16, 32, 48, 16, 32], false, 0x20).view_of())?.encryption == .Encrypted
+}
+
+test "one sample or a constant whole-block size leaves encryption undetermined" {
+    assert inspect(file_with_sizes([16], false, 0xde).view_of())?.encryption == .Undetermined
+    // Eight channels of 16-bit PCM also use 16 bytes per sample.
+    assert inspect(file_with_sizes([16, 16, 16], true, 0xde).view_of())?.encryption == .Undetermined
 }
 
 test "rejects truncated containers" {

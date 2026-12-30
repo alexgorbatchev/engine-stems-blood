@@ -1,0 +1,234 @@
+namespace engine_stems_blood
+
+// Synthetic Mach-O files with a caller-chosen key. No application bytes appear here.
+
+priv const text_offset: u64 = 0x400
+
+priv fn subtract_constant(index: u64) -> u64 {
+    index * 7 + 3
+}
+
+/// An importer call site, an initializer body, and the reference to its key object.
+priv fn program(body: Vec<u64>) -> Vec<u64> {
+    let words: Vec<u64> = [0x90000008, 0x91000108, 0x94000000 | ((0x800 - 8) / 4)]
+    for word in body {
+        words.push(word)
+    }
+    for word in [0x94000000u64, 0x90000008, 0x91000108, 0xd65f03c0] {
+        words.push(word)
+    }
+    words
+}
+
+/// Early Engine DJ layout: each byte is `encoded ^ (21 + index)`.
+priv fn xor_body(key: [u8; 16]) -> Vec<u64> {
+    let words: Vec<u64> = [0x528002a8, 0xb90003e8]
+    for i in 0..16 {
+        words.push(0xb94003e8)
+        words.push(0x11000108 | (i << 10))
+        words.push(0x52800009 | (key[i].to_u64() << 5))
+        words.push(0x4a090108)
+        words.push(0x390003e8 | ((i + 4) << 10))
+    }
+    for i in 0..16 {
+        words.push(0x394003e8 | ((i + 4) << 10))
+        words.push(0xb94003e9)
+        words.push(0x11000129 | (i << 10))
+        words.push(0x4a080128)
+        words.push(0x390003e8 | ((i + 4) << 10))
+    }
+    words.push(0x390003ff | (20 << 10))
+    words
+}
+
+/// Later layout: obfuscated immediates are stored first, then decoded with `byte - constant`.
+priv fn subtract_body(key: [u8; 16]) -> Vec<u64> {
+    let words = Vec.new<u64>()
+    for i in 0..16 {
+        words.push(0x52800008 | (((key[i].to_u64() + subtract_constant(i)) & 0xff) << 5))
+        words.push(0x390003e8 | ((i + 4) << 10))
+    }
+    for i in 0..16 {
+        words.push(0x394003e8 | ((i + 4) << 10))
+        words.push(0x51000108 | (subtract_constant(i) << 10))
+        words.push(0x390003e8 | ((i + 4) << 10))
+    }
+    words.push(0x390003ff | (20 << 10))
+    words
+}
+
+priv fn put_words(mut data: Vec<u8>, start: u64, words: [u64]) {
+    for index in 0..words.len() {
+        for byte in 0..4 {
+            data[start + index * 4 + byte] = (words[index] >> (byte * 8)).to_u8()
+        }
+    }
+}
+
+priv fn put_text(mut data: Vec<u8>, start: u64, text: str) {
+    for index in 0..text.len() {
+        data[start + index] = text.byte(index)
+    }
+}
+
+priv fn put_section(mut data: Vec<u8>, start: u64, name: str, address: u64, size: u64, fields: [u64]) {
+    put_text(mut data, start, name)
+    put_text(mut data, start + 16, "__TEXT")
+    put_words(mut data, start + 32, [address & 0xffffffff, address >> 32, size, 0])
+    put_words(mut data, start + 48, fields)
+}
+
+/// Wraps instructions in a minimal ARM64 Mach-O with an `_av_aes_init` import stub.
+priv fn mach_o(words: Vec<u64>) -> Vec<u8> {
+    let data = Vec.filled<u8>(0x900, 0)
+    put_words(mut data, 0, [0xfeedfacf, 0x0100000c, 0, 2, 3, 72 + 160 + 24 + 80, 0, 0])
+    put_words(mut data, 32, [0x19, 232])
+    put_text(mut data, 40, "__TEXT")
+    put_words(mut data, 56, [0, 1, 0x1000, 0, 0, 0, 0x900, 0, 7, 5, 2, 0])
+    put_section(mut data, 104, "__text", 0x100000400, words.len() * 4, [text_offset, 2, 0, 0, 0x80000400, 0, 0, 0])
+    put_section(mut data, 184, "__stubs", 0x100000c00, 12, [0x800, 2, 0, 0, 8, 0, 12, 0])
+    put_words(mut data, 264, [2, 24, 0x820, 1, 0x840, 32])
+    put_words(mut data, 288, [0xb, 80])
+    put_words(mut data, 344, [0x830, 1])
+    put_words(mut data, 0x820, [1, 1])
+    put_text(mut data, 0x841, "_av_aes_init")
+    put_words(mut data, text_offset, words)
+    data
+}
+
+priv fn fat(cpu: u64, slice: Vec<u8>) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    for word in [0xcafebabeu64, 2, 0x01000007, 3, 48, 0, 0, cpu, 0, 48, slice.len(), 0] {
+        data.push_u32_be(word.to_u32())
+    }
+    data.push_bytes(slice)
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn refusal(binary: [u8]) -> str {
+    match (try find_key(binary)) {
+        .Ok(_) => "accepted",
+        .Err(error) => error.reason.clone(),
+    }
+}
+
+test "recovers a key built with exclusive-or decoding" {
+    assert find_key(mach_o(program(xor_body(synthetic_key))))? == synthetic_key
+}
+
+test "recovers a key built with subtract decoding" {
+    assert find_key(mach_o(program(subtract_body(synthetic_key))))? == synthetic_key
+}
+
+test "a cipher read from a binary decrypts samples" {
+    let cipher = Cipher.from_engine_binary(mach_o(program(subtract_body(synthetic_key))))?
+    let out = std.bytes.Bytes.new()
+    assert decrypt_sample(cipher, unhex("6fe9671e4de7a96fd2022d61ef944988"), mut out)
+    assert out.view_of() == unhex("20414243444546474849").view_of()
+}
+
+test "selects the ARM64 slice of a universal binary" {
+    let thin = mach_o(program(xor_body(synthetic_key)))
+    assert find_key(fat(0x0100000c, thin))? == synthetic_key
+    assert refusal(fat(0x01000007, thin)) == "Engine DJ binary has no ARM64 slice"
+    let cut = fat(0x0100000c, thin)
+    cut.truncate(200)
+    assert refusal(cut) == "reading the ARM64 slice: Invalid fat arch offset or size"
+}
+
+test "refuses files that are not ARM64 Mach-O" {
+    assert refusal("short") == "parsing Engine DJ Mach-O binary: Invalid Mach-O header size or alignment"
+    assert refusal(Vec.filled<u8>(64, 0)) == "parsing Engine DJ Mach-O binary: Unsupported Mach-O header"
+    let intel = mach_o(program(xor_body(synthetic_key)))
+    put_words(mut intel, 4, [0x01000007])
+    assert refusal(intel).starts_with("unsupported Engine DJ architecture")
+}
+
+test "refuses unknown and incomplete initializer layouts" {
+    let unknown = "no supported Engine DJ AES key initializer found."
+    // Bytes written once were never decoded in place.
+    let once = subtract_body(synthetic_key)
+    once.truncate(32)
+    once.push(0x390003ff | (20 << 10))
+    assert refusal(mach_o(program(once))).starts_with(unknown)
+    // The buffer has no zero terminator.
+    let open = subtract_body(synthetic_key)
+    let _ = open.pop()?
+    assert refusal(mach_o(program(open))).starts_with(unknown)
+    // An instruction outside the evaluated subset ends the attempt.
+    let foreign = subtract_body(synthetic_key)
+    foreign.push(0x1b097d08)
+    assert refusal(mach_o(program(foreign))).starts_with(unknown)
+    // The initializer names a different global object than the importer's caller.
+    let elsewhere = program(subtract_body(synthetic_key))
+    elsewhere[elsewhere.len() - 2] = 0x91004108
+    assert refusal(mach_o(elsewhere)).starts_with(unknown)
+}
+
+test "refuses initializers that disagree about the key" {
+    let words = program(xor_body(synthetic_key))
+    for word in program(xor_body(b"another-key-1234")) {
+        words.push(word)
+    }
+    assert words.len() * 4 > 0x400
+    assert refusal(large_mach_o(words)) == "ambiguous Engine DJ key initializers"
+    let same = program(xor_body(synthetic_key))
+    for word in program(xor_body(synthetic_key)) {
+        same.push(word)
+    }
+    assert find_key(large_mach_o(same))? == synthetic_key
+}
+
+/// `mach_o` with its instructions moved past the tables, for programs over one kilobyte.
+priv fn large_mach_o(words: Vec<u64>) -> Vec<u8> {
+    let data = mach_o([])
+    for _ in 0..words.len() * 4 {
+        data.push(0)
+    }
+    put_words(mut data, 144, [words.len() * 4, 0, 0x900])
+    put_words(mut data, 0x900, words)
+    data
+}
+
+test "refuses binaries without the AES import" {
+    let renamed = mach_o(program(xor_body(synthetic_key)))
+    renamed[0x84c] = 'x'
+    assert refusal(renamed) == "Engine DJ binary has no av_aes_init import"
+    let longer = mach_o(program(xor_body(synthetic_key)))
+    longer[0x84d] = 'x'
+    assert refusal(longer) == "Engine DJ binary has no av_aes_init import"
+    let detached = mach_o(program(xor_body(synthetic_key)))
+    put_words(mut detached, 288, [0x26])
+    assert refusal(detached) == "Engine DJ binary is missing import tables"
+    let misindexed = mach_o(program(xor_body(synthetic_key)))
+    put_words(mut misindexed, 252, [9])
+    assert refusal(misindexed) == "invalid indirect symbol index: Invalid Mach-O indirect symbol index or count"
+}
+
+test "survives truncated and damaged binaries" {
+    let whole = mach_o(program(subtract_body(synthetic_key)))
+    for length in 0..whole.len() {
+        // The string table, which ends at 0x860, is the last part the reader needs.
+        assert (try find_key(whole.view_of()[..length])).is_ok() == (length >= 0x860)
+    }
+    // Every header and table field pushed to its extremes must stay a refusal, never a trap.
+    for at in 0..0x150 {
+        for value in [0x00u8, 0x7f, 0xff] {
+            let damaged = whole.clone()
+            damaged[at] = value
+            let _ = try find_key(damaged)
+        }
+    }
+}
+
+test "decodes ARM64 logical immediates" {
+    // Encodings assembled from the architecture's bitmask rules.
+    assert logical_immediate(0x320003e0) == .Some(1)
+    assert logical_immediate(0xb2407fe0) == .Some(0xffffffff)
+    assert logical_immediate(0x3200f3e0) == .Some(0x55555555)
+    assert logical_immediate(0xb200f3e0) == .Some(0x5555555555555555)
+    assert logical_immediate(0x32080fe0) == .Some(0x0f000000)
+    assert logical_immediate(0xb2410be0) == .Some(0x8000000000000003)
+    assert logical_immediate(0x32007fe0) == .None
+    assert logical_immediate(0x324003e0) == .None
+}

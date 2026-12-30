@@ -1,0 +1,82 @@
+namespace engine_stems_blood
+
+priv const synthetic_key: [u8; 16] = b"synthetic-key123"
+
+priv fn unhex(text: str) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    let high = 0u8
+    for index in 0..text.len() {
+        let digit = text.byte(index)
+        let value = if digit <= '9' { digit - '0' } else { digit - 'a' + 10 }
+        if index % 2 == 0 {
+            high = value
+        } else {
+            bytes.push(high * 16 + value)
+        }
+    }
+    bytes
+}
+
+priv fn key_from_hex(text: str) -> [u8; 16] {
+    let bytes = unhex(text)
+    let key: [u8; 16] = [0; 16]
+    for index in 0..16 {
+        key[index] = bytes[index]
+    }
+    key
+}
+
+priv fn raw_blocks(key: str, ciphertext: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    decrypt_blocks(cipher_from_key(key_from_hex(key)), unhex(ciphertext), mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "decrypts the FIPS-197 AES-128 example vectors" {
+    // Appendix C.1, then appendix B.
+    assert raw_blocks("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a")
+        == unhex("00112233445566778899aabbccddeeff")
+    assert raw_blocks("2b7e151628aed2a6abf7158809cf4f3c", "3925841d02dc09fbdc118597196a0b32")
+        == unhex("3243f6a8885a308d313198a2e0370734")
+}
+
+test "decrypts the NIST SP 800-38A ECB-AES128 vectors" {
+    let ciphertext = "3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf43b1cd7f598ece23881b00e3ed0306887b0c785e27e8ad3f8223207104725dd4"
+    let plaintext = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+    assert raw_blocks("2b7e151628aed2a6abf7158809cf4f3c", ciphertext) == unhex(plaintext)
+}
+
+test "generates the FIPS-197 substitution box" {
+    let table = substitution_box()
+    // First row, last row, and the worked example S-box({53}) = {ed}.
+    assert table[0..16] == unhex("637c777bf26b6fc53001672bfed7ab76").view_of()
+    assert table[240..256] == unhex("8ca1890dbfe6426841992d0fb054bb16").view_of()
+    assert table[0x53] == 0xed
+}
+
+// Ciphertexts below come from OpenSSL's aes-128-ecb with the synthetic key.
+test "strips PKCS#7 padding after a partial and a full final block" {
+    let cipher = cipher_from_key(synthetic_key)
+    let out = std.bytes.Bytes.new()
+    assert decrypt_sample(cipher, unhex("6fe9671e4de7a96fd2022d61ef944988"), mut out)
+    assert out.view_of() == unhex("20414243444546474849").view_of()
+    out.clear()
+    assert decrypt_sample(cipher, unhex("f37e4aa5fbe0e42d752337a9960fab1b3a0e8d1cfb33d5c3bda102a4e000c67cbce3c340eef596f194eeec228604fb91"), mut out)
+    assert out.view_of() == unhex("210102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").view_of()
+}
+
+test "refuses malformed padding and partial blocks without output" {
+    let cipher = cipher_from_key(synthetic_key)
+    let out = std.bytes.Bytes.new()
+    out.push_str("kept")
+    // A zero length, a length over one block, and unequal padding bytes.
+    for ciphertext in ["d5ab818e35605c79940828f773fa2940", "03709d541b9b06e3a6de662302914e2a", "244860f51396369e9df323a0ccfe08a7"] {
+        assert !decrypt_sample(cipher, unhex(ciphertext), mut out)
+        assert out.to_str()? == "kept"
+    }
+    assert !decrypt_sample(cipher, unhex("6fe9671e4de7a96fd2022d61ef9449"), mut out)
+    assert !decrypt_sample(cipher, unhex("6fe9671e4de7a96fd2022d61ef94498800"), mut out)
+    assert !decrypt_sample(cipher, [], mut out)
+    assert !decrypt_sample(cipher_from_key(key_from_hex("000102030405060708090a0b0c0d0e0f")), unhex("6fe9671e4de7a96fd2022d61ef944988"), mut out)
+    assert out.to_str()? == "kept"
+}
