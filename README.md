@@ -29,12 +29,12 @@ Each call takes the layout that was read from the same bytes.
 
 `read_layout` validates every sample table and refuses fragmented files and boxes that store their own file offsets. `Layout.decrypt` and `Layout.encrypt` rewrite the first track and return a container with updated sample sizes and chunk offsets. Other tracks and unrelated boxes are preserved. `encrypt` does not check whether the input is already encrypted. The closure runs before each sample, and its failure stops the work.
 
-AES-128-ECB is implemented here because Blood 0.0.26 provides only AES-GCM. The tests check it against the FIPS-197 and NIST SP 800-38A vectors. The implementation is not constant-time and is meant for local files.
+AES-128-ECB is implemented here because Blood 0.0.28 provides only AES-GCM. The tests check it against the FIPS-197 and NIST SP 800-38A vectors. The implementation is not constant-time and is meant for local files.
 
 The container and key layouts derive from [engine-stem-cli](https://github.com/alexgorbatchev/engine-stem-cli).
 
 ## Develop
 
-Install Blood 0.0.26, then run `just check` to type-check, lint, and run the tests. The tests build their containers and Mach-O files in memory with a made-up key.
+Install Blood 0.0.28, then run `just check` to type-check, lint, and run the tests. The tests build their containers and Mach-O files in memory with a made-up key.
 
 [MIT License](LICENSE)
